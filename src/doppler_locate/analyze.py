@@ -1,0 +1,121 @@
+"""End-to-end analysis: audio -> Doppler curves -> ADS-B + ground heights -> location search."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from .adsb import LICENSE, AdsbStore, fetch_window, tracks_from_table
+from .audio import SpectrogramConfig, compute_spectrogram, ingest
+from .detect import RidgeConfig, extract_curves
+from .physics import CopernicusDEM, speed_of_sound
+from .remote import Remote
+from .search import HeightField, LocateResult, Locator, SearchConfig, curves_from_extraction
+from .timeutil import parse_bbox, parse_duration, parse_time
+
+
+@dataclass
+class AnalysisRequest:
+    source: str
+    time: str  # approximate recording start (ISO-8601, UTC)
+    bbox: str  # "south,west,north,east"
+    time_window: str = "30m"
+    margin_km: float = 40.0
+    pad: str = "10m"
+    instance: str = "prod-0"
+    temp_c: float = 15.0
+    snr: float = 3.0
+    fine_m: float = 200.0
+    heights_m: float = 100.0
+    decoys: int = 0
+    decoy_pad: str = "1h"
+    explore: bool = False  # allow a single explained curve (slower, weaker evidence)
+    sample_rate: int = 8000
+
+
+def _fetch_data(req: AnalysisRequest, t_lo, t_hi, remote: Remote | None, work: Path, say: Callable[[str], None]):
+    """ADS-B table and height field, locally or via the remote machine."""
+    box = parse_bbox(req.bbox)
+    if remote is None:
+        table, info = fetch_window(t_lo, t_hi, box, req.margin_km, req.instance, AdsbStore(), progress=say)
+        dem = CopernicusDEM()
+        heights = HeightField.from_dem(dem, _padded(box, req.margin_km), req.heights_m)
+        return table, heights, info
+    say(f"remote {remote.host}: fetching ADS-B (cached on the remote; only the filtered slice is copied back)")
+    rpath = remote.temp_path(".parquet")
+    out = remote.run(["fetch-adsb", "--time", t_lo.isoformat(), "--time-window", "0s", "--duration",
+                      f"{(t_hi - t_lo).total_seconds():.0f}s", "--pad", "0s", "--bbox", req.bbox,
+                      "--margin-km", str(req.margin_km), "--instance", req.instance, "--export", rpath])  # fmt: skip
+    say("  " + "\n  ".join(ln for ln in out.splitlines() if "downloaded" in ln or "cache hit" in ln or "aircraft tracks" in ln))
+    local = work / "adsb_slice.parquet"
+    n = remote.fetch(rpath, local)
+    say(f"  copied {n / 1e6:.2f} MB")
+    hpath = remote.temp_path(".npz")
+    remote.run(["dem-grid", "--bbox", req.bbox, "--spacing-m", str(req.heights_m), "--out", hpath])
+    hlocal = work / "heights.npz"
+    n = remote.fetch(hpath, hlocal)
+    say(f"  height grid copied: {n / 1e6:.2f} MB")
+    return pq.read_table(local), HeightField.load(hlocal), [{"remote": remote.host}]
+
+
+def _padded(box, margin_km):  # heights are only needed over the search bbox itself
+    return box
+
+
+def analyze(
+    req: AnalysisRequest,
+    out_dir: Path,
+    remote: Remote | None = None,
+    say: Callable[[str], None] = lambda m: None,
+) -> tuple[LocateResult, dict]:
+    t_begin = time.perf_counter()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    c = speed_of_sound(req.temp_c)
+
+    say("1/4 audio -> Doppler curves")
+    clip = ingest(req.source, out_dir, req.sample_rate)
+    spec = compute_spectrogram(clip.samples, clip.sample_rate, SpectrogramConfig())
+    extraction = extract_curves(spec, ridge_cfg=RidgeConfig(snr_threshold=req.snr), c=c)
+    curves = curves_from_extraction(extraction)
+    say(f"  {len(extraction.tracks)} ridges, {len(extraction.fits)} groups, {len(curves)} usable curves ({clip.duration:.0f} s of audio)")
+    summary: dict = {
+        "audio": {"file": str(clip.wav_path), "duration_s": clip.duration, "speed_of_sound_mps": c},
+        "extraction": extraction.to_dict(),
+        "adsb_license": LICENSE,
+    }
+    if not curves:
+        res = LocateResult([], "no_confident_match", ["no usable Doppler curves were extracted from the audio"],
+                           (None, None, None), {})  # type: ignore[arg-type]
+        summary["result"] = res.to_dict()
+        (out_dir / "analysis.json").write_text(json.dumps(summary, indent=2))
+        return res, summary
+
+    t0 = parse_time(req.time)
+    w = parse_duration(req.time_window)
+    pad = parse_duration(req.pad)
+    extra = parse_duration(req.decoy_pad) if req.decoys > 0 else 0.0
+    t_lo = t0 - timedelta(seconds=w + pad + extra)
+    t_hi = t0 + timedelta(seconds=w + clip.duration + pad + extra)
+    say(f"2/4 ADS-B + ground heights for {t_lo:%Y-%m-%d %H:%M}Z .. {t_hi:%H:%M}Z")
+    table, heights, info = _fetch_data(req, t_lo, t_hi, remote, out_dir, say)
+    tracks = tracks_from_table(table)
+    say(f"  {len(tracks)} aircraft tracks")
+    summary["adsb"] = {"n_tracks": len(tracks), "days": info}
+
+    say("3/4 location search")
+    cfg = SearchConfig(c=c, fine_m=req.fine_m, min_consistent=1 if req.explore else 0)
+    locator = Locator(tracks, parse_bbox(req.bbox), heights, cfg)
+    res = locator.locate(curves, t0.timestamp(), w, decoys=req.decoys)
+    summary["config"] = asdict(cfg)
+    summary["result"] = res.to_dict()
+    summary["runtime_s"] = round(time.perf_counter() - t_begin, 1)
+    (out_dir / "analysis.json").write_text(json.dumps(summary, indent=2, default=float))
+    say(f"4/4 done in {summary['runtime_s']} s")
+    return res, summary

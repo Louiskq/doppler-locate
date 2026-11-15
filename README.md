@@ -3,8 +3,8 @@
 Estimate where an audio/video recording was made by matching the Doppler curves of passing
 aircraft heard in it against historical ADS-B flight tracks.
 
-Status: **Stage 4 of 7** done (audio -> Doppler curves -> physics forward model -> ADS-B data).
-Stages 5-7 (location search, output, validation) are next.
+Status: **Stage 5 of 7** done (audio -> Doppler curves -> forward model -> ADS-B -> location search).
+Stages 6-7 (maps/plots/output polish, validation on real recordings) are next.
 
 ## Quick start
 ```bash
@@ -86,6 +86,40 @@ uv run doppler-locate fetch-adsb --time "2026-11-14T12:00Z" --time-window 30m --
 * Data window: load generously. Sound heard now was emitted earlier (an approaching aircraft's heard
   range is stretched by `1/(1-M)`), so the default `--pad` is 10 minutes either side.
 
+## Stage 5: location search (`doppler_locate.search`) and `analyze`
+```bash
+# on the machine doing the search (e.g. a laptop); the big data stays on the VM
+uv run doppler-locate analyze recording.mp4 --time "2026-11-14T12:00Z" --time-window 5m \
+    --bbox "55.85,-3.60,56.00,-3.20" --remote vm --decoys 8 -o out/
+```
+1. **Coarse pass.** For every flight and every node of a ~1 km grid the geometric closest approach gives
+   (distance, time, speed). A (flight, node) pair is plausible for a curve if these match the curve's
+   Stage 2 hints within loose tolerances (the straight-line fit is biased on real tracks, so these are
+   hints, not measurements). The curves must also imply the same recording-clock offset, i.e. the time
+   gaps between flyovers must match the flights' gaps (at least two curves, unless `--explore`).
+2. **Fine pass** (default 200 m grid inside and around the surviving cells). A cheap pre-screen, then the
+   full forward model per (location, flight, curve); each curve's source frequency is solved in closed
+   form and the shared clock offset by a +/-6 s search. **Outlier-tolerant:** a curve that no flight explains
+   is left unexplained at a fixed cost (aircraft without ADS-B, false ridges), and the best location is the
+   one explaining the most curves well.
+3. **Refinement** of each posterior mode with Nelder-Mead; **modes**, not grid points, are the candidates,
+   each with a share of the posterior and 68 % / 95 % radii. Likelihood is tempered (capped effective
+   sample size, 1 Hz noise floor) because model errors are systematic.
+4. **Verdict**: `confident`, `ambiguous` (several plausible locations) or `no_confident_match` (poor fit,
+   a matched flight covering < 70 % of its curve, only one of several curves explained, or, with
+   `--decoys N`, indistinguishable from chance: the search is repeated with the clock window shifted to
+   times where the real flyovers cannot appear, which measures how good a luck-match is).
+
+What the answer looks like depends on how much the data constrain it: with the clock known only to
++/-W, one curve fixes a *stripe* along the flight track on either side of it (left/right mirror images are
+indistinguishable); several flyovers by different flights pin a point because they must share one clock
+offset. The tool reports that honestly (`ambiguous`, mode masses) rather than picking a spot.
+
+**Where things run.** `--remote vm` runs the heavy-data steps on the VM and copies back only small files:
+the ADS-B download/filter (3 GB per UTC day, streamed, cached on the VM as Parquet) returns a filtered slice
+(typically < 5 MB), and the DEM (30 MB tiles, on the VM) returns a ~100 m ground-height grid (< 5 MB).
+Nothing large is stored on the machine running the search.
+
 ## Known limitations (be sceptical of the numbers)
 * The fit assumes a **straight, constant-speed** path and a uniform speed of sound (set `--temp`).
   Turning or climbing aircraft, wind, and refraction create systematic errors that the reported
@@ -109,5 +143,8 @@ uv run doppler-locate fetch-adsb --time "2026-11-14T12:00Z" --time-window 30m --
 * ADS-B altitude must be *geometric* (ellipsoidal). Barometric altitude can be off by 100 m or more
   and would bias the distance; the Stage 4 loader must convert or flag it.
 * GLO-30 is a surface model (tree tops, buildings) so ground height is only good to a few metres.
+* Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not yet calibrated on
+  real recordings**, so treat the credible radii as rough. Wind and refraction are ignored in the search.
+* A recording that contains only one extractable flyover cannot be located (the verdict says so).
 * Validated on synthetic signals and on audio synthesised from real ADS-B tracks; real recordings
   made at known places are still to come.

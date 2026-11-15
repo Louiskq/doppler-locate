@@ -144,7 +144,7 @@ def test_compiled_kernel_equals_pure_python_kernel():
     fast = predict_ratio(tr, many, t_rx, C, w)
     ratio = np.empty_like(fast.ratio)
     te = np.empty_like(fast.ratio)
-    dop._kernel.py_func(many, t_rx, tr.t, tr.pos, tr.vel, tr.seg_ok, C, *w, ratio, te)
+    dop._kernel.py_func(many, t_rx, np.zeros(len(many)), tr.t, tr.pos, tr.vel, tr.seg_ok, C, *w, ratio, te)
     np.testing.assert_allclose(fast.ratio, ratio, rtol=1e-12)
     np.testing.assert_allclose(fast.t_emit, te, rtol=0, atol=1e-9)
 
@@ -196,3 +196,13 @@ def test_unix_epoch_timestamps_converge():
     got = predict_ratio(tr, obs, t_rx + epoch, C).ratio[0]
     assert np.isfinite(got).all()
     np.testing.assert_allclose(got, received_frequency(t_rx, t0, v, d, 1.0, C), rtol=1e-7)
+
+
+def test_per_observer_time_offsets_equal_shifting_the_times():
+    obs, tr, t0 = straight_line_case(120.0, 800.0)
+    many = obs + np.array([[0, 0, 0], [300, -200, 100], [-500, 50, 0]], float)
+    t_rx = np.linspace(t0 - 30, t0 + 30, 40)
+    offs = np.array([0.0, 2.5, -4.0])
+    got = predict_ratio(tr, many, t_rx, C, t_offsets=offs).ratio
+    for k in range(3):
+        np.testing.assert_allclose(got[k], predict_ratio(tr, many[k], t_rx + offs[k], C).ratio[0], rtol=0, atol=0)

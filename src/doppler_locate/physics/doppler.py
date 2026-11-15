@@ -52,13 +52,13 @@ def _segment(tq, t):
 
 
 @njit(parallel=True, cache=True)
-def _kernel(obs, t_rx, t, p, v, seg_ok, c, w0, w1, w2, out_ratio, out_te):
+def _kernel(obs, t_rx, t_off, t, p, v, seg_ok, c, w0, w1, w2, out_ratio, out_te):
     n_obs, m = obs.shape[0], t_rx.shape[0]
     n = t.shape[0]
     for k in prange(n_obs):
         ox, oy, oz = obs[k, 0], obs[k, 1], obs[k, 2]
         for i in range(m):
-            tr = t_rx[i]
+            tr = t_rx[i] + t_off[k]
             tc = min(max(tr, t[0]), t[n - 1])
             j = _segment(tc, t)
             px, py, pz, vx, vy, vz = _hermite(tc, j, t, p, v)
@@ -122,17 +122,24 @@ def predict_ratio(
     t_rx,
     c: float = 343.0,
     wind=(0.0, 0.0, 0.0),
+    t_offsets=None,
 ) -> ForwardResult:
-    """Received/source frequency ratio for each observer (rows) and reception time (columns)."""
+    """Received/source frequency ratio for each observer (rows) and reception time (columns).
+
+    `t_offsets` (one per observer, default 0) is added to `t_rx` for that observer, so candidates
+    with different clock-offset hypotheses can share one call (and one set of relative times).
+    """
     obs = np.ascontiguousarray(np.atleast_2d(np.asarray(observers_ecef, dtype=float)))
     if obs.shape[1] != 3:
         raise ValueError("observers_ecef must have shape (3,) or (K, 3)")
     t_rx = np.ascontiguousarray(np.atleast_1d(np.asarray(t_rx, dtype=float)))
     w = np.asarray(wind, dtype=float)
+    n_obs = obs.shape[0]
+    t_off = np.zeros(n_obs) if t_offsets is None else np.ascontiguousarray(np.broadcast_to(np.asarray(t_offsets, float), (n_obs,)))
     ratio = np.empty((obs.shape[0], t_rx.shape[0]))
     t_emit = np.empty_like(ratio)
     _kernel(
-        obs, t_rx, np.ascontiguousarray(track.t), np.ascontiguousarray(track.pos),
+        obs, t_rx, t_off, np.ascontiguousarray(track.t), np.ascontiguousarray(track.pos),
         np.ascontiguousarray(track.vel), np.ascontiguousarray(track.seg_ok),
         float(c), float(w[0]), float(w[1]), float(w[2]), ratio, t_emit,
     )  # fmt: skip
