@@ -22,6 +22,7 @@ class FitConfig:
     d_bounds: tuple[float, float] = (2.0, 30000.0)
     v_min: float = 5.0
     v_max_mach: float = 0.98
+    min_plausible_speed: float = 15.0  # slower than this is a drifting static tone, not an aircraft
 
 
 def _model(x: np.ndarray, t: np.ndarray, k: np.ndarray, c: float) -> np.ndarray:
@@ -118,6 +119,8 @@ def fit_group(group: HarmonicGroup, cfg: FitConfig | None = None, start: np.ndar
         flags.append("many_outliers")
     if x[1] > 0.99 * v_hi or x[1] < 1.01 * cfg.v_min:
         flags.append("speed_at_bound")
+    if x[1] < cfg.min_plausible_speed:
+        flags.append("implausible_speed")
     if x[2] > 0.99 * cfg.d_bounds[1] or x[2] < 1.01 * cfg.d_bounds[0]:
         flags.append("distance_at_bound")
     if sig[1] / x[1] > 0.10:

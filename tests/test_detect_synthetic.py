@@ -159,3 +159,13 @@ def test_json_declares_uncertainties_are_statistical_only():
     _, _, res = run()
     d = res.to_dict()
     assert d["curves"] and all(c["uncertainty_kind"] == "statistical_only" for c in d["curves"])
+
+
+def test_bounded_or_implausible_fits_are_not_usable():
+    from doppler_locate.detect.types import CurveFit
+
+    base = {"track_ids": [0], "harmonics": [1], "n_points": 100, "n_inliers": 100, "values": {}, "sigmas": {}, "cov": [],
+                "t_heard_cpa_s": 0.0, "t_heard_cpa_sigma_s": 0.0, "rms_hz": 0.2, "speed_of_sound_mps": 343.0}
+    assert CurveFit(**base, flags=["poorly_constrained_speed"]).ok  # weak but a real measurement
+    for bad in ("speed_at_bound", "distance_at_bound", "implausible_speed", "poor_fit"):
+        assert not CurveFit(**base, flags=[bad]).ok, bad

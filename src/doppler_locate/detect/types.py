@@ -78,7 +78,8 @@ class CurveFit:
 
     @property
     def ok(self) -> bool:
-        return not any(f in self.flags for f in ("poor_fit", "too_few_points", "fit_failed"))
+        bad = ("poor_fit", "too_few_points", "fit_failed", "speed_at_bound", "distance_at_bound", "implausible_speed")
+        return not any(f in self.flags for f in bad)
 
     def to_dict(self) -> dict:
         def pair(name: str) -> dict:

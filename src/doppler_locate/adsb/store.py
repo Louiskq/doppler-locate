@@ -99,11 +99,14 @@ def fetch_window(
     drop_stale: bool = True,
     drop_ground: bool = True,
     progress: Callable[[str], None] | None = None,
+    widen_s: float = 3600.0,
 ) -> tuple[pa.Table, list[dict]]:
     """ADS-B points within [t_start, t_end] (UTC) and `bbox` grown by `margin_km`.
 
     Returns (table, per-day info). Days already cached (by any covering extract) are not
-    downloaded again.
+    downloaded again. On a cache miss the extraction is widened by `widen_s` (hour-aligned,
+    within the UTC day) because the whole day is streamed anyway; later requests for nearby
+    times then hit the cache instead of re-downloading ~3 GB.
     """
     store = store or AdsbStore()
     wide = expand_bbox(bbox, margin_km)
@@ -118,10 +121,15 @@ def fetch_window(
             table = filter_table(pq.read_table(cached), lo, hi, wide)
             info.append({"day": str(day), "cache": str(cached), "downloaded": False, "n_points": table.num_rows})
         else:
-            q = Query(lo, hi, wide, drop_stale, drop_ground)
+            day0 = datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()
+            wlo = max(day0, math.floor((lo - widen_s) / 3600.0) * 3600.0)
+            whi = min(day0 + 86400.0, math.ceil((hi + widen_s) / 3600.0) * 3600.0)
+            request = {**request, "t_start": wlo, "t_end": whi}
+            q = Query(wlo, whi, wide, drop_stale, drop_ground)
             t0 = time.time()
             table, prov = extract_day(day, q, instance, progress)
             path = store.save(instance, day, request, table, prov)
+            table = filter_table(table, lo, hi, wide)
             info.append({"day": str(day), "cache": str(path), "downloaded": True, "n_points": table.num_rows, **prov})
             if progress:
                 progress(f"  {day}: {table.num_rows} points kept, {time.time() - t0:.0f} s, cached at {path}")

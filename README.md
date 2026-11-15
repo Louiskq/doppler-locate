@@ -143,6 +143,13 @@ Nothing large is stored on the machine running the search.
 * ADS-B altitude must be *geometric* (ellipsoidal). Barometric altitude can be off by 100 m or more
   and would bias the distance; the Stage 4 loader must convert or flag it.
 * GLO-30 is a surface model (tree tops, buildings) so ground height is only good to a few metres.
+* **Stage 2 is the weak link in a busy scene** (measured on audio synthesised from the real Edinburgh
+  ADS-B, 600 s, 5 aircraft audible within 8 km): its harmonic grouping merged unrelated ridges and none
+  of its 16 groups matched a real flyover, so the search correctly returned `no_confident_match`. Fed the
+  *true* curves of the same four real flights (with biased speed/distance hints), Stage 5 located the
+  listener to 10 m, recovered the clock offset to 0.1 s and identified all four flights. Next step:
+  match individual ridges to the forward model directly instead of relying on Stage 2's grouped
+  straight-line fits. Single-aircraft scenes work (see above); crowded ones do not yet.
 * Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not yet calibrated on
   real recordings**, so treat the credible radii as rough. Wind and refraction are ignored in the search.
 * A recording that contains only one extractable flyover cannot be located (the verdict says so).

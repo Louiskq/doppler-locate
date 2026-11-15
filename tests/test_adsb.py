@@ -230,7 +230,7 @@ def test_fetch_window_downloads_once_and_reuses_a_covering_cache(served_days, tm
     assert 0 < small.num_rows < big.num_rows
     assert min(small["t"].to_pylist()) >= (t0 + timedelta(minutes=2)).timestamp()
     # a request outside the cached window must download again
-    _, info3 = fetch_window(t0 - timedelta(hours=1), t0, box, margin_km=10, store=store)
+    _, info3 = fetch_window(t0 - timedelta(hours=5), t0 - timedelta(hours=4, minutes=50), box, margin_km=10, store=store)
     assert info3[0]["downloaded"]
     meta = json.loads(next((tmp_path / "adsb").rglob("*.json")).read_text())
     assert meta["release_tag"] == release_tag(DAY, "prod-0") and "ODbL" in meta["license"]
@@ -335,3 +335,16 @@ def test_real_release_listing():
     assert [p.name.rsplit(".", 1)[-1] for p in parts] == ["aa", "ab"]
     assert all(p.size and p.size > 5e8 for p in parts)
     assert parts[0].url.startswith("https://github.com/adsblol/globe_history_2026/releases/download/")
+
+
+def test_cache_miss_widens_the_extraction_so_nearby_requests_hit(served_days, tmp_path):
+    store = AdsbStore(tmp_path)
+    t0 = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
+    box = (55.5, -4.0, 56.3, -3.0)
+    first, info1 = fetch_window(t0, t0 + timedelta(minutes=10), box, margin_km=20, store=store)
+    assert info1[0]["downloaded"]
+    n = len(served_days.requests)
+    # 40 minutes later: outside the first request, inside the widened extraction
+    _, info2 = fetch_window(t0 + timedelta(minutes=40), t0 + timedelta(minutes=50), box, margin_km=20, store=store)
+    assert not info2[0]["downloaded"] and len(served_days.requests) == n
+    assert max(first["t"].to_pylist()) <= (t0 + timedelta(minutes=10)).timestamp()  # still returns only what was asked

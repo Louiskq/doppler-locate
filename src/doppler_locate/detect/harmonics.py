@@ -57,7 +57,7 @@ def _assign_numbers(rel: np.ndarray, cfg: HarmonicConfig) -> tuple[int, np.ndarr
     for q in range(1, cfg.max_harmonic + 1):
         n = q * rel
         nr = np.round(n)
-        if np.all(nr >= 1) and np.all(nr <= cfg.max_harmonic * 2) and np.all(
+        if np.all(nr >= 1) and np.all(nr <= cfg.max_harmonic) and np.all(
             np.abs(n - nr) <= np.maximum(0.06, 0.01 * n)
         ):
             return q, nr.astype(int)
