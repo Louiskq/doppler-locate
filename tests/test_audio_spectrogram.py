@@ -113,3 +113,26 @@ def test_missing_file_is_a_clean_error(tmp_path: Path):
     res = CliRunner().invoke(app, ["spectrogram", str(tmp_path / "nope.wav")])
     assert res.exit_code == 1
     assert "no such file" in res.output
+
+
+@needs_ffmpeg
+def test_ingest_url_via_local_http_server(tmp_path: Path):
+    """End-to-end URL path (yt-dlp generic extractor -> ffmpeg) against a local server."""
+    import functools
+    import http.server
+    import threading
+
+    y, _ = chirp_signal(duration=4.0)
+    serve = tmp_path / "serve"
+    serve.mkdir()
+    wavfile.write(serve / "flyover.wav", SR, y)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(serve))
+    handler.log_message = lambda *a, **k: None  # type: ignore[attr-defined]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/flyover.wav"
+        clip = ingest(url, tmp_path / "out", sample_rate=SR, user_agent="doppler-locate-test/0.1")
+    finally:
+        server.shutdown()
+    assert abs(clip.duration - 4.0) < 0.05

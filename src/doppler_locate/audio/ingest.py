@@ -40,7 +40,7 @@ def _require(tool: str) -> None:
         raise IngestError(f"`{tool}` not found on PATH; install it first.")
 
 
-def download_audio(url: str, workdir: Path) -> Path:
+def download_audio(url: str, workdir: Path, user_agent: str | None = None) -> Path:
     """Download the best audio stream of `url` with yt-dlp and return its path."""
     workdir.mkdir(parents=True, exist_ok=True)
     for stale in workdir.glob("download.*"):
@@ -52,6 +52,8 @@ def download_audio(url: str, workdir: Path) -> Path:
         "-o", str(workdir / "download.%(ext)s"),
         url,
     ]  # fmt: skip
+    if user_agent:
+        cmd[3:3] = ["--user-agent", user_agent]
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         raise IngestError(f"yt-dlp failed for {url}:\n{proc.stderr.strip()[-2000:]}")
@@ -99,12 +101,13 @@ def ingest(
     sample_rate: int = 8000,
     start: float | None = None,
     duration: float | None = None,
+    user_agent: str | None = None,
 ) -> AudioClip:
     """Fetch (if URL), decode to mono WAV in `out_dir`, and load the samples."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if is_url(source):
-        src = download_audio(source, out_dir / "_download")
+        src = download_audio(source, out_dir / "_download", user_agent)
     else:
         src = Path(source).expanduser()
         if not src.is_file():
