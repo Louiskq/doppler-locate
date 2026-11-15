@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Annotated
 
@@ -119,5 +120,48 @@ def extract(
             f"{'OK' if fit.ok else 'REJECTED'}{' [' + ', '.join(fit.flags) + ']' if fit.flags else ''}"
         )
         save_fit_plot(result, i, out_dir / f"{stem}_curve{i}.png")
+    if any(f.ok for f in result.fits):
+        typer.echo(
+            "note  : +/- are statistical only. The straight-line model is biased for accelerating or "
+            "turning aircraft (10-25% on real airport departures); treat speed and distance as hints."
+        )
     typer.echo(f"json  : {out_dir / f'{stem}_curves.json'}")
     typer.echo(f"png   : {overlay}")
+
+
+@app.command("fetch-adsb")
+def fetch_adsb(
+    time: Annotated[str, typer.Option(help="Approximate recording start, e.g. 2026-11-14T12:00Z.")],
+    bbox: Annotated[str, typer.Option(help="Search region 'south,west,north,east' (degrees).")],
+    time_window: Annotated[str, typer.Option(help="Uncertainty on --time, e.g. 30m (+/-).")] = "30m",
+    duration: Annotated[str, typer.Option(help="Recording length, e.g. 5m.")] = "0s",
+    pad: Annotated[str, typer.Option(help="Extra time either side: sound heard now was emitted earlier.")] = "10m",
+    margin_km: Annotated[float, typer.Option(help="Keep aircraft this far outside the bbox (audibility).")] = 40.0,
+    instance: Annotated[str, typer.Option(help="adsb.lol instance: prod-0, prod-1 or staging-0.")] = "prod-0",
+    cache: Annotated[Path | None, typer.Option(help="Cache directory (default ~/.cache/doppler-locate).")] = None,
+    include_stale: Annotated[bool, typer.Option(help="Keep points flagged stale (default: drop).")] = False,
+) -> None:
+    """Download (and cache) historical ADS-B for a time window and region."""
+    from datetime import timedelta
+
+    from .adsb import LICENSE, AdsbStore, ReleaseNotFound, fetch_window, tracks_from_table
+    from .timeutil import parse_bbox, parse_duration, parse_time
+
+    try:
+        t0 = parse_time(time)
+        win, dur, pad_s = parse_duration(time_window), parse_duration(duration), parse_duration(pad)
+        box = parse_bbox(bbox)
+        t_lo, t_hi = t0 - timedelta(seconds=win + pad_s), t0 + timedelta(seconds=win + dur + pad_s)
+        table, info = fetch_window(
+            t_lo, t_hi, box, margin_km, instance, AdsbStore(cache), drop_stale=not include_stale,
+            progress=typer.echo,
+        )  # fmt: skip
+    except (ValueError, ReleaseNotFound) as e:
+        typer.secho(f"error: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from e
+    tracks = tracks_from_table(table)
+    typer.echo(f"window: {t_lo:%Y-%m-%d %H:%M}Z .. {t_hi:%Y-%m-%d %H:%M}Z   region: {box} (+{margin_km:g} km)")
+    for d in info:
+        typer.echo(f"  {d['day']}: {d['n_points']} points  [{'downloaded' if d['downloaded'] else 'cache hit'}]  {d['cache']}")
+    typer.echo(f"{len(tracks)} aircraft tracks; altitude source: {dict(Counter(t.meta['alt_source'] for t in tracks))}")
+    typer.echo(f"data: adsb.lol, {LICENSE}")

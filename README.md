@@ -3,8 +3,8 @@
 Estimate where an audio/video recording was made by matching the Doppler curves of passing
 aircraft heard in it against historical ADS-B flight tracks.
 
-Status: **Stage 2 of 7** done (audio -> spectrogram -> Doppler curve extraction and fitting).
-Stages 3-7 (ADS-B forward model, data loaders, location search, output, validation) are next.
+Status: **Stage 4 of 7** done (audio -> Doppler curves -> physics forward model -> ADS-B data).
+Stages 5-7 (location search, output, validation) are next.
 
 ## Quick start
 ```bash
@@ -35,10 +35,67 @@ and `<name>_curve<i>.png` (observed vs model with residuals).
 Reported times: `t_emit_cpa_s` is when the aircraft was at closest approach, i.e. the time to
 compare with ADS-B; `t_heard_cpa_s` adds the sound travel time (`d / c`, often 1-3 s).
 
+## Stage 3: forward physics model (`doppler_locate.physics`)
+Given an aircraft track and a listener position, predict the frequency ratio `f_rx / f0` over time.
+* `geo.py`: WGS84 geodetic <-> ECEF and local ENU frames (checked against pyproj).
+* `track.py`: `AircraftTrack`, a cubic Hermite interpolant in ECEF through the ADS-B positions *and*
+  velocities (exact for cubic paths). Gaps longer than `max_gap_s` and times outside the track are
+  reported as invalid (NaN), never extrapolated or guessed.
+* `doppler.py`: solves the emission time exactly, `|r_obs - r_ac(t_e) - w (t_rx - t_e)| = c (t_rx - t_e)`
+  (Newton), then `f_rx/f0 = (c + n.w) / (c - n.(v_ac - w))`, exact for a uniform wind `w`
+  and reducing to `c / (c - v_radial)` in calm air. One numba kernel evaluates many candidate
+  listener positions at once (~370 ns per evaluation per core).
+* `nuisance.py`: per-candidate nuisance fit: source frequency `f0` in closed form and the recording
+  clock offset by a 1-D search.
+* `dem.py`: ground height from the Copernicus GLO-30 DEM (free anonymous AWS bucket, cached) plus
+  the EGM2008 geoid, giving *ellipsoidal* heights that match ADS-B geometric altitude. Attribution:
+  "Produced using Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and (c) Airbus Defence and Space
+  GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved."
+
+Verified against: the Stage 2 analytic model (1e-10), a brute-force root solve on a curved-Earth
+great-circle track with wind (1e-8), a closed-form collinear wind case, and the pure-Python
+twin of the compiled kernel. Stage 2 decodes audio synthesised from this model.
+
+Practical consequences: sound heard now was emitted earlier, and for an approaching aircraft the
+heard range is stretched by `1/(1 - M)` (about 3.4x at 0.7 Mach), so ADS-B windows must be loaded
+with a generous time pad (minutes) around the recording.
+
+## Stage 4: historical ADS-B (`doppler_locate.adsb`)
+```bash
+uv run doppler-locate fetch-adsb --time "2026-11-14T12:00Z" --time-window 30m --duration 10m \
+    --bbox "55.7,-3.9,56.1,-3.0" --margin-km 40
+```
+* **Source: adsb.lol** (`adsblol/globe_history_<year>` GitHub releases, free, no account). Licence
+  **ODbL 1.0**: attribute adsb.lol, and share any derived database you redistribute under the same
+  licence. One release per UTC day per instance (`prod-0`, `staging-0`, ...), ~3 GB, covering Dec 2025
+  onwards for the 2026 repo (older years in their own repos).
+* The tar has no index, so each day is **streamed** (resumable on dropped connections) and filtered
+  as it goes: ~4 minutes and ~3 GB of traffic per day on one VM core, ~0.5 MB stored. Points are kept
+  only inside the time window and the bbox grown by `--margin-km` (+1 neighbour each side for
+  interpolation). Results are cached as Parquet; any cached extract that covers a later request is
+  reused without downloading.
+* Stored per point: time, lat, lon, baro and **geometric** altitude, ground speed, track, vertical
+  rates, flags, source (`adsb_icao`, `mlat`, `tisb_*`, ...). Stale-position and on-ground points are
+  dropped by default.
+* `tracks_from_table` builds `AircraftTrack`s in SI units: geometric altitude (already ellipsoidal) is
+  used; holes are filled from the baro offset; aircraft with none fall back to baro + geoid and are
+  marked `alt_source = "baro+geoid"` (can be ~100 m off). TIS-B sources are excluded by default.
+* **OpenSky Network is not implemented**: its historical database (Trino) needs an OpenSky account
+  plus an approved data-access request, and is research/non-commercial only. adsb.lol covers the
+  need without one; tell me if you want OpenSky added once you have access.
+* Data window: load generously. Sound heard now was emitted earlier (an approaching aircraft's heard
+  range is stretched by `1/(1-M)`), so the default `--pad` is 10 minutes either side.
+
 ## Known limitations (be sceptical of the numbers)
 * The fit assumes a **straight, constant-speed** path and a uniform speed of sound (set `--temp`).
   Turning or climbing aircraft, wind, and refraction create systematic errors that the reported
-  sigmas do **not** include. Sigmas are statistical, inflated for overlapping windows.
+  sigmas do **not** include (`uncertainty_kind: statistical_only`). **Measured on real tracks** (audio
+  synthesised from 11 real airport departures at Edinburgh, 2026-11-14): speed was 10-26% low and
+  distance 10-37% low while the reported sigma was ~1.5%. Closest-approach time was good to ~1.5 s.
+  Use speed/distance only as loose hints to prune candidates; final scoring (Stage 5) uses the full
+  forward model on the real track, not these fits.
+* Airborne data only: on-ground points are dropped, so a departure's ground roll and an arrival's
+  rollout are not modelled (an arrival's track ends at touchdown, a departure's starts at lift-off).
 * The distance is the 3-D slant range, so altitude and ground distance are not separated here.
 * **Faint tails are lost.** Per-frame peak picking cannot recover parts of a curve whose
   per-frame SNR is at noise level (typically the far asymptotes), which weakens the speed
@@ -47,4 +104,10 @@ compare with ADS-B; `t_heard_cpa_s` adds the sound travel time (`d / c`, often 1
   `poorly_constrained_speed`); treat those speeds as unreliable.
 * The fundamental is relative to the lowest *detected* harmonic; a missing fundamental cannot
   be told apart from a harmonic series starting higher.
-* Validated so far on synthetic signals only (see `tests/`); real recordings are still to come.
+* Wind is a single uniform vector (no shear/refraction); the speed of sound is one value at the
+  listener. Real propagation over many km differs, especially for high-altitude jets.
+* ADS-B altitude must be *geometric* (ellipsoidal). Barometric altitude can be off by 100 m or more
+  and would bias the distance; the Stage 4 loader must convert or flag it.
+* GLO-30 is a surface model (tree tops, buildings) so ground height is only good to a few metres.
+* Validated on synthetic signals and on audio synthesised from real ADS-B tracks; real recordings
+  made at known places are still to come.

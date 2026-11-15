@@ -96,6 +96,7 @@ class CurveFit:
             "cpa_distance_m": pair("cpa_distance_m"),
             "rms_hz": self.rms_hz,
             "speed_of_sound_mps": self.speed_of_sound_mps,
+            "uncertainty_kind": "statistical_only",  # excludes path-model error; see README
             "covariance_order": ["t_emit_cpa_s", "speed_mps", "cpa_distance_m", "fundamental_hz"],
             "covariance": self.cov,
             "flags": self.flags,

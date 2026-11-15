@@ -153,3 +153,9 @@ def test_peak_location_is_sub_bin_accurate_on_a_chirp():
     near = np.abs(err) < 3.0
     assert near.mean() > 0.95  # almost every frame has a detection on the chirp
     assert np.sqrt(np.mean(err[near] ** 2)) < 0.08  # bin spacing is 0.5 Hz
+
+
+def test_json_declares_uncertainties_are_statistical_only():
+    _, _, res = run()
+    d = res.to_dict()
+    assert d["curves"] and all(c["uncertainty_kind"] == "statistical_only" for c in d["curves"])
