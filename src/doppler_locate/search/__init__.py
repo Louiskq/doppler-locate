@@ -7,6 +7,7 @@ from .locate import (
     SearchConfig,
     curves_from_extraction,
 )
+from .ridges import curves_from_ridges
 
 __all__ = [
     "Candidate",
@@ -18,5 +19,6 @@ __all__ = [
     "SearchConfig",
     "TrackGeometry",
     "curves_from_extraction",
+    "curves_from_ridges",
     "observer_positions",
 ]

@@ -29,7 +29,7 @@ def test_three_flyovers_localise_the_listener_and_the_clock_offset(world):
     assert best.delta_s == pytest.approx(DELTA_TRUE, abs=0.5)
     assert sorted(f["icao"] for f in best.flights) == ["aaa111", "bbb222", "ccc333"]
     assert best.rms_hz < 0.3 and best.refined
-    assert res.verdict == "confident", (res.verdict, res.reasons, [(c.rms_hz, c.mass) for c in res.candidates])
+    assert res.verdict == "likely", (res.verdict, res.reasons, [(c.rms_hz, c.mass) for c in res.candidates])
     assert best.mass > 0.6 and best.r95_m < 1500
     # the coarse pass must discard most of the area, not scan everything
     assert res.stats["fine_nodes"] < 0.5 * (BBOX[2] - BBOX[0]) * (BBOX[3] - BBOX[1]) / (200 / 111200) ** 2 / 0.66 * 1.0
@@ -50,9 +50,9 @@ def test_single_curve_is_honestly_ambiguous_between_the_two_sides_of_the_track(w
 
 def test_no_confident_match_when_the_true_flights_are_not_in_the_data(world):
     _, distractors, curves = world
-    res = make_locator(distractors).search(curves, T0, W)
+    res = make_locator(distractors).locate(curves, T0, W, decoys=5)
+    # a chance match may fit well, but shifted-clock decoys then fit just as well: it is not claimed
     assert res.verdict == "no_confident_match", (res.verdict, res.reasons)
-    assert not res.candidates or res.candidates[0].rms_hz > 3.0 or res.candidates[0].mass < 0.6
 
 
 def test_gating_removes_flights_with_the_wrong_closest_approach_time(world):
@@ -83,7 +83,7 @@ def test_decoy_test_gives_a_small_p_value_for_a_real_match(world):
     real = res.stats["best_grid_rms_hz"]
     assert all(b > 3 * real for b in res.stats["decoy_best_rms_hz"])  # chance matches are far worse
     assert res.decoy_p == pytest.approx(1 / (len(res.stats["decoy_shifts_s"]) + 1))  # best possible p
-    assert res.verdict == "confident" and any("weak" in r for r in res.reasons)  # honest about few decoys
+    assert res.verdict == "likely" and any("weak" in r for r in res.reasons)  # honest about few decoys
 
 
 def test_decoy_shifts_skip_windows_without_traffic(world):
@@ -93,3 +93,34 @@ def test_decoy_shifts_skip_windows_without_traffic(world):
     assert all(abs(x) <= 2 * 3600 for x in far)  # only shifts where tracks exist
     empty = Locator([make_flight("zzz", 90, 2000, 500, 80, T0 + 10 * 3600)], BBOX, HeightField.constant(GROUND, BBOX), SearchConfig())
     assert empty.decoy_shifts(T0, W, 3) == []  # no traffic near T0: no fair decoys
+
+
+def test_unreliable_timing_ridges_are_found_by_the_wide_clock_search(world):
+    """Recede-tail ridges give closest-approach hints that can be a minute or more off; the search must
+    not trust them: it locates on the coarse grid over a wide clock range, then refines."""
+    from doppler_locate.search import ObservedCurve
+
+    truth, distractors, curves = world
+    weak = [
+        ObservedCurve(cv.t, cv.f, cv.k, t_emit_cpa=cv.t_emit_cpa + bias, speed=1.0, distance=1.0,
+                      flags=("poor_fit", "poorly_constrained_speed", "poorly_constrained_distance"),
+                      label=cv.label, time_sigma_s=150.0)
+        for cv, bias in zip(curves, (66.0, -40.0, 90.0))
+    ]  # fmt: skip
+    small = (55.84, -3.50, 55.96, -3.30)  # a smaller area and fewer distractors keep this test affordable
+    loc = Locator(truth + distractors[:3], small, HeightField.constant(GROUND, small), SearchConfig())
+    res = loc.search(weak, T0, W)
+    best = res.candidates[0]
+    assert metres(best.lat, best.lon) < 200.0, (metres(best.lat, best.lon), res.verdict, res.reasons)
+    assert best.delta_s == pytest.approx(DELTA_TRUE, abs=1.0)
+    assert best.n_flights == 3 and res.stats["wide_seeds"] > 0
+
+
+def test_a_single_flight_matched_by_two_harmonic_ridges_is_not_dismissed_as_chance(world):
+    truth, _, curves = world
+    c = curves[0]
+    harmonic_2 = type(c)(c.t, c.f * 2.0, c.k, c.t_emit_cpa, c.speed, c.distance, c.flags, "A2")
+    res = make_locator([truth[0]]).search([c, harmonic_2], T0 + DELTA_TRUE, 3.0)
+    best = res.candidates[0]
+    assert best.n_flights == 1 and best.harmonic_pair  # same flight, h ratio 2: not a coincidence
+    assert res.verdict == "ambiguous"  # but one aircraft alone still cannot pin a position

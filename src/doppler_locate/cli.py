@@ -211,6 +211,7 @@ def analyze(
     fine_m: Annotated[float, typer.Option(help="Fine search grid spacing (m).")] = 200.0,
     decoys: Annotated[int, typer.Option(help="Chance-level test with this many shifted-clock searches.")] = 0,
     explore: Annotated[bool, typer.Option(help="Allow a single explained curve (slower, weaker evidence).")] = False,
+    matching: Annotated[str, typer.Option(help="ridges (each ridge on its own) or groups (Stage 2 harmonic groups).")] = "ridges",
 ) -> None:
     """Estimate where a recording was made from the Doppler curves of passing aircraft."""
     from .analyze import AnalysisRequest
@@ -218,7 +219,7 @@ def analyze(
     from .remote import Remote, RemoteError
 
     req = AnalysisRequest(source, time, bbox, time_window, margin_km, pad, instance, temp, snr, fine_m,
-                          decoys=decoys, explore=explore)  # fmt: skip
+                          decoys=decoys, explore=explore, matching=matching)  # fmt: skip
     try:
         res, _summary = run(req, out_dir, Remote(remote, remote_repo) if remote else None, typer.echo)
     except (IngestError, ValueError, RemoteError) as e:

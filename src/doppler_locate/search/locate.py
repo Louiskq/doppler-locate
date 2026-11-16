@@ -46,6 +46,7 @@ class ObservedCurve:
     distance: float  # fitted closest-approach distance, m (a hint)
     flags: tuple[str, ...] = ()
     label: str = ""
+    time_sigma_s: float = 0.0  # uncertainty of t_emit_cpa (0 = trust the fit; large for ridges with an extrapolated closest approach)
 
     @classmethod
     def from_fit(cls, group: HarmonicGroup, fit: CurveFit, max_points: int = 300, label: str = "") -> ObservedCurve:
@@ -62,7 +63,7 @@ class ObservedCurve:
 
     def subsample(self, n: int) -> ObservedCurve:
         stride = max(1, math.ceil(len(self.t) / n))
-        return ObservedCurve(self.t[::stride], self.f[::stride], self.k[::stride], self.t_emit_cpa, self.speed, self.distance, self.flags, self.label)
+        return ObservedCurve(self.t[::stride], self.f[::stride], self.k[::stride], self.t_emit_cpa, self.speed, self.distance, self.flags, self.label, self.time_sigma_s)
 
 
 def curves_from_extraction(result, max_points: int = 300) -> list[ObservedCurve]:
@@ -91,6 +92,11 @@ class SearchConfig:
     dt_grid_s: float = 0.1
     prescreen_points: int = 40  # cheap first look at the reference curve: few points ...
     prescreen_dt_s: float = 0.25  # ... on a coarse time grid
+    wide_step_s: float = 0.5  # clock-offset step when the reference curve's timing is unreliable
+    wide_dt_s: float = 0.25  # coarser time grid for those (their ridges vary slowly)
+    seed_chi_ratio: float = 4.0  # coarse seeds: chi2 within this factor of the best (rank-based: absolute scores are uninformative)
+    fine_chi_ratio: float = 9.0  # same idea at the fine pre-screen for wide-reference hypotheses
+    max_seeds: int = 12
     prescreen_factor: float = 1.0  # ... and a lenient threshold (x outlier_rms_hz)
     max_missing_frac: float = 0.3
     missing_penalty_hz: float = 10.0
@@ -103,7 +109,8 @@ class SearchConfig:
     max_rms_hz: float = 3.0  # explained curves worse than this => "no confident match"
     outlier_rms_hz: float = 8.0  # an unexplained curve costs this rms; a curve fitting worse is left unexplained
     min_consistent: int = 0  # curves that must share a flight + clock offset for a node to survive (0 = auto: 2 if there are 2+ curves, else 1)
-    max_curves: int = 6  # keep the best-constrained curves only (the search cost grows with their square)
+    max_curves: int = 10  # keep the best-constrained curves only (cost grows with their number)
+    n_reference: int = 4  # curves tried as the clock-offset reference (an answer needs >= 2 explained curves, so one is among the best)
     min_mass: float = 0.6  # posterior mass the best candidate must hold to be "confident"
 
 
@@ -111,7 +118,7 @@ class SearchConfig:
 
 
 @njit(parallel=True, cache=True)
-def _consistent(delta, tol, need, out):
+def _consistent(delta, tol, need, sig, out):
     """out[x] = True if, for some curve k0 and flight f0, at least `need` curves (k0 included) have a
     plausible flight whose clock offset agrees with f0's within tol. delta is (K, F, X) with NaN where
     a flight is not plausible for a curve."""
@@ -129,7 +136,7 @@ def _consistent(delta, tol, need, out):
                         continue
                     for f in range(n_f):
                         dk = delta[k, f, x]
-                        if (not np.isnan(dk)) and abs(dk - d0) <= tol:
+                        if (not np.isnan(dk)) and abs(dk - d0) <= tol + sig[k0] + sig[k]:
                             count += 1
                             break
                 if count >= need:
@@ -190,6 +197,9 @@ class Candidate:
     flights: list[dict]  # per curve: icao, callsign, f0_hz, coverage, explained
     n_explained: int = 0
     n_curves: int = 0
+    score_hz: float = float("inf")  # robust score: rms over ALL curves, unexplained ones at the outlier cost (ranking key)
+    n_flights: int = 0  # distinct flights among the explained curves
+    harmonic_pair: bool = False  # two explained curves of one flight have an integer frequency ratio
     mass: float = 0.0  # share of the posterior held by this candidate's mode
     r68_m: float = float("nan")
     r95_m: float = float("nan")
@@ -200,6 +210,7 @@ class Candidate:
             "lat": self.lat, "lon": self.lon, "ground_height_m": self.ground_height_m,
             "rms_hz": self.rms_hz, "clock_offset_s": self.delta_s, "flights": self.flights,
             "curves_explained": self.n_explained, "curves_total": self.n_curves,
+            "score_hz": self.score_hz, "flights_explained": self.n_flights, "harmonic_pair": self.harmonic_pair,
             "posterior_mass": self.mass, "radius_68_m": self.r68_m, "radius_95_m": self.r95_m,
             "refined": self.refined,
         }  # fmt: skip
@@ -208,7 +219,7 @@ class Candidate:
 @dataclass
 class LocateResult:
     candidates: list[Candidate]
-    verdict: str  # "confident" | "ambiguous" | "no_confident_match"
+    verdict: str  # "confident" (passed a powered chance test) | "likely" (all checks pass, chance not tested) | "ambiguous" | "no_confident_match"
     reasons: list[str]
     heat: tuple[np.ndarray, np.ndarray, np.ndarray]  # (lat, lon, posterior weight) of searched nodes
     stats: dict = field(default_factory=dict)
@@ -220,6 +231,23 @@ class LocateResult:
             "candidates": [c.to_dict() for c in self.candidates],
             "decoy_p_value": self.decoy_p, "stats": self.stats,
         }  # fmt: skip
+
+
+def _harmonic_pair(assign, f0s, tol: float = 0.03) -> bool:
+    """True if two explained curves of one flight have source-frequency products h = k*f0 in an
+    integer ratio (2..8): two ridges that agree on a flight *and* are harmonics are not a coincidence."""
+    by_flight: dict[int, list[float]] = {}
+    for f, h in zip(assign, f0s):
+        if f >= 0 and np.isfinite(h):
+            by_flight.setdefault(int(f), []).append(float(h))
+    for hs in by_flight.values():
+        for i in range(len(hs)):
+            for j in range(len(hs)):
+                if i != j and hs[i] > 0:
+                    r = hs[j] / hs[i]
+                    if 1.9 <= r <= 8.1 and abs(r - round(r)) <= tol * round(r):
+                        return True
+    return False
 
 
 # ----------------------------------------------------------------------------- search
@@ -256,7 +284,7 @@ class Locator:
                 tol = cfg.speed_tol * (1.4 if "one_sided_coverage" in curve.flags else 1.0)
                 ok &= (v >= curve.speed / tol) & (v <= curve.speed * tol)
             delta = t - (T0 + curve.t_emit_cpa)
-            ok &= np.abs(delta) <= W + cfg.delta_slack_s + slack_m / np.maximum(v, 30.0)
+            ok &= np.abs(delta) <= W + max(cfg.delta_slack_s, curve.time_sigma_s) + slack_m / np.maximum(v, 30.0)
         return ok, delta
 
     def _all_cpa(self, obs, dmax, flight_ids):
@@ -274,12 +302,13 @@ class Locator:
         return delta
 
     # ---- fine scoring of one (flight, curve) over nodes
-    def _chi2(self, flight: int, curve: ObservedCurve, obs, delta_ref, T0, shifts, dt: float | None = None):
+    def _chi2(self, flight: int, curve: ObservedCurve, obs, delta_ref, T0, shifts, dt: float | None = None, shift_range: float | None = None):
         cfg = self.cfg
         dt = cfg.dt_grid_s if dt is None else dt
+        sr = cfg.shift_range_s if shift_range is None else shift_range
         n = len(obs)
-        tau0 = curve.t.min() - cfg.shift_range_s - 2 * dt
-        n_m = math.ceil((curve.duration + 2 * cfg.shift_range_s) / dt) + 5
+        tau0 = curve.t.min() - sr - 2 * dt
+        n_m = math.ceil((curve.duration + 2 * sr) / dt) + 5
         t_rel = tau0 + dt * np.arange(n_m)
         chi2, f0, nv = np.empty((n, len(shifts))), np.empty((n, len(shifts))), np.empty((n, len(shifts)), dtype=np.int64)
         step = max(1, int(4e6 // n_m))  # bound the ratio-grid memory
@@ -313,8 +342,10 @@ class Locator:
         all_ids = list(range(len(self.tracks)))
         d, t, v = self._all_cpa(cobs, dmax, all_ids)
         delta = self._delta_stack(curves, d, t, v, T0, W, 0.71 * sp_c)
+        delta_c, tcpa_c = delta, t  # coarse delta / CPA times: kept for seeding the wide clock search below
         ok_c = np.zeros(len(cobs), dtype=bool)
-        _consistent(np.ascontiguousarray(delta), cfg.time_consistency_s + 2 * 0.71 * sp_c / 50.0, need, ok_c)
+        sig = np.array([c.time_sigma_s for c in curves])
+        _consistent(np.ascontiguousarray(delta), cfg.time_consistency_s + 2 * 0.71 * sp_c / 50.0, need, sig, ok_c)
         stats["coarse_nodes"], stats["coarse_survivors"] = len(cobs), int(ok_c.sum())
         stats["coarse_spacing_m"] = round(sp_c)
         if not ok_c.any():
@@ -343,17 +374,16 @@ class Locator:
 
         slack_f = 0.71 * sp_f
         d, t, v = self._all_cpa(obs, dmax, active)
+        tcpa_f = t
         delta = self._delta_stack(curves, d, t, v, T0, W, slack_f)
         tol_f = cfg.time_consistency_s + 2 * slack_f / 50.0
         ok_f = np.zeros(n_s, dtype=bool)
-        _consistent(np.ascontiguousarray(delta), tol_f, need, ok_f)
+        _consistent(np.ascontiguousarray(delta), tol_f, need, sig, ok_f)
         stats["fine_survivors"] = int(ok_f.sum())
         if not ok_f.any():
             return self._empty(["no fine-grid location is consistent with the curves"], stats, t_begin)
 
         # ---- fine scoring (outlier-tolerant)
-        shifts = np.arange(-cfg.shift_range_s, cfg.shift_range_s + 0.5 * cfg.shift_step_s, cfg.shift_step_s)
-        n_j = len(shifts)
         n_pts = float(sum(len(c.t) for c in curves))
         cap = np.array([len(c.t) * cfg.outlier_rms_hz**2 for c in curves])  # cost of leaving a curve unexplained
         best_cost = np.full(n_s, np.inf)  # robust total chi2 (Hz^2)
@@ -362,69 +392,116 @@ class Locator:
         best_f0 = np.full((n_s, n_curves), np.nan)
         best_nv = np.zeros((n_s, n_curves), dtype=int)
         best_chi = np.zeros((n_s, n_curves))
-
         fast = [c.subsample(cfg.prescreen_points) for c in curves]
         n_prescreened = 0
-        for k0 in range(n_curves):
+        shifts = np.arange(-cfg.shift_range_s, cfg.shift_range_s + 0.5 * cfg.shift_step_s, cfg.shift_step_s)
+        n_j = len(shifts)
+        chunk = max(100, int(3e6 // n_j))
+        fx, fy = _local_xy(node_lat, node_lon, float(np.mean(self.bbox[::2])), float(np.mean(self.bbox[1::2])))
+        cx, cy = _local_xy(cla, clo, float(np.mean(self.bbox[::2])), float(np.mean(self.bbox[1::2])))
+        n_seeds = 0
+        for k0 in range(min(cfg.n_reference, n_curves)):
+            # a reference curve with unreliable timing is first located on the *coarse* grid over a wide
+            # clock-offset range (ranking is sharp even at 1 km spacing); the best coarse nodes seed the
+            # fast narrow-window fine pass below
+            wide = sig[k0] > cfg.shift_range_s
+            half_w = sig[k0] + tol_f
+            shifts_w = np.arange(-half_w, half_w + 0.5 * cfg.wide_step_s, cfg.wide_step_s)
             for a0, f0 in enumerate(active):
-                nodes0 = np.nonzero(ok_f & np.isfinite(delta[k0, a0]))[0]
+                if wide:
+                    nc = np.nonzero(ok_c & np.isfinite(delta_c[k0, f0]))[0]
+                    if len(nc) == 0:
+                        continue
+                    dref_c = delta_c[k0, f0][nc]
+                    chi_c, _, _ = self._chi2(f0, curves[k0], cobs[nc], dref_c, T0, shifts_w, dt=cfg.wide_dt_s, shift_range=half_w)
+                    cmin = np.min(np.where(np.isfinite(chi_c), chi_c, np.inf), axis=1)
+                    if not np.isfinite(cmin).any() or cmin.min() >= cap[k0]:
+                        continue
+                    jc = np.argmin(np.where(np.isfinite(chi_c), chi_c, np.inf), axis=1)
+                    pick = np.nonzero(cmin <= min(cfg.seed_chi_ratio * max(cmin.min(), 1e-6), cap[k0]))[0]
+                    pick = pick[np.argsort(cmin[pick])][: cfg.max_seeds]
+                    n_seeds += len(pick)
+                    chosen_dref = np.full(n_s, np.nan)
+                    best_c = np.full(n_s, np.inf)
+                    for q in pick:
+                        near = np.hypot(fx - cx[nc[q]], fy - cy[nc[q]]) <= 1.6 * sp_c
+                        better = near & (cmin[q] < best_c)
+                        # clock offset and along-track position trade off: moving the listener changes the
+                        # flight's closest-approach time, so shift the reference offset by that change
+                        chosen_dref[better] = dref_c[q] + shifts_w[jc[q]] + (tcpa_f[a0][better] - tcpa_c[f0, nc[q]])
+                        best_c[better] = cmin[q]
+                    nodes0 = np.nonzero(np.isfinite(chosen_dref))[0]
+                    dref = chosen_dref[nodes0]
+                else:
+                    nodes0 = np.nonzero(ok_f & np.isfinite(delta[k0, a0]))[0]
+                    dref = delta[k0, a0][nodes0]
                 if len(nodes0) == 0:
                     continue
-                dref = delta[k0, a0][nodes0]
-                # cheap pre-screen of the reference curve, then the full evaluation on the survivors
+                dt_h, half, dt_pre = None, cfg.shift_range_s, cfg.prescreen_dt_s
+                # cheap pre-screen of the reference curve (chunked), then the full evaluation on the survivors
                 cf = fast[k0]
-                chi_p, _, _ = self._chi2(f0, cf, obs[nodes0], dref, T0, shifts, dt=cfg.prescreen_dt_s)
                 lim = len(cf.t) * (cfg.outlier_rms_hz * cfg.prescreen_factor) ** 2
-                ok_p = np.min(np.where(np.isfinite(chi_p), chi_p, np.inf), axis=1) < lim
+                pre_min = np.full(len(nodes0), np.inf)
+                for c0 in range(0, len(nodes0), chunk):
+                    sl = slice(c0, c0 + chunk)
+                    chi_p, _, _ = self._chi2(f0, cf, obs[nodes0[sl]], dref[sl], T0, shifts, dt=dt_pre, shift_range=half)
+                    pre_min[sl] = np.min(np.where(np.isfinite(chi_p), chi_p, np.inf), axis=1)
+                # absolute scores are weakly informative (most nodes score < 8 Hz): after a wide seeding keep
+                # only nodes close to the best score of this hypothesis
+                thr = min(lim, cfg.fine_chi_ratio * max(float(pre_min.min()), 1e-9)) if wide else lim
+                ok_p = pre_min < thr
                 if not ok_p.any():
                     continue
                 nodes0, dref = nodes0[ok_p], dref[ok_p]
                 n_prescreened += int(ok_p.sum())
-                chi0, f00, nv0 = self._chi2(f0, curves[k0], obs[nodes0], dref, T0, shifts)
-                keep0 = np.isfinite(chi0).any(axis=1) & (np.min(np.where(np.isfinite(chi0), chi0, np.inf), axis=1) < cap[k0])
-                if not keep0.any():
-                    continue
-                nodes0, dref, chi0, f00, nv0 = nodes0[keep0], dref[keep0], chi0[keep0], f00[keep0], nv0[keep0]
-                n0 = len(nodes0)
-                tot = np.zeros((n0, n_j))
-                arg_f = [np.full((n0, n_j), -1, dtype=int) for _ in range(n_curves)]
-                val_f0 = [np.full((n0, n_j), np.nan) for _ in range(n_curves)]
-                val_nv = [np.zeros((n0, n_j), dtype=int) for _ in range(n_curves)]
-                val_chi = [np.full((n0, n_j), cap[k]) for k in range(n_curves)]
-                expl0 = chi0 < cap[k0]
-                tot += np.where(expl0, chi0, np.inf)
-                arg_f[k0] = np.where(expl0, f0, -1)
-                val_f0[k0], val_nv[k0], val_chi[k0] = f00, nv0, np.where(expl0, chi0, cap[k0])
-                for k, cv in enumerate(curves):
-                    if k == k0:
+                for c0 in range(0, len(nodes0), chunk):
+                    nodes_c, dref_c = nodes0[c0 : c0 + chunk], dref[c0 : c0 + chunk]
+                    chi0, f00, nv0 = self._chi2(f0, curves[k0], obs[nodes_c], dref_c, T0, shifts, dt=dt_h, shift_range=half)
+                    keep0 = np.min(np.where(np.isfinite(chi0), chi0, np.inf), axis=1) < cap[k0]
+                    if not keep0.any():
                         continue
-                    best_k = np.full((n0, n_j), cap[k])
-                    for a1, f1 in enumerate(active):
-                        dk = delta[k, a1][nodes0]
-                        sel = np.nonzero(np.isfinite(dk) & (np.abs(dk - dref) <= tol_f))[0]
-                        if len(sel) == 0:
+                    nodes_c, dref_c, chi0, f00, nv0 = nodes_c[keep0], dref_c[keep0], chi0[keep0], f00[keep0], nv0[keep0]
+                    n0 = len(nodes_c)
+                    tot = np.zeros((n0, n_j))
+                    arg_f = [np.full((n0, n_j), -1, dtype=int) for _ in range(n_curves)]
+                    val_f0 = [np.full((n0, n_j), np.nan) for _ in range(n_curves)]
+                    val_nv = [np.zeros((n0, n_j), dtype=int) for _ in range(n_curves)]
+                    val_chi = [np.full((n0, n_j), cap[k]) for k in range(n_curves)]
+                    expl0 = chi0 < cap[k0]
+                    tot += np.where(expl0, chi0, np.inf)
+                    arg_f[k0] = np.where(expl0, f0, -1)
+                    val_f0[k0], val_nv[k0], val_chi[k0] = f00, nv0, np.where(expl0, chi0, cap[k0])
+                    for k, cv in enumerate(curves):
+                        if k == k0:
                             continue
-                        chi2, f0v, nv = self._chi2(f1, cv, obs[nodes0[sel]], dref[sel], T0, shifts)
-                        better = chi2 < best_k[sel]
-                        best_k[sel] = np.where(better, chi2, best_k[sel])
-                        arg_f[k][sel] = np.where(better, f1, arg_f[k][sel])
-                        val_f0[k][sel] = np.where(better, f0v, val_f0[k][sel])
-                        val_nv[k][sel] = np.where(better, nv, val_nv[k][sel])
-                        val_chi[k][sel] = np.where(better, chi2, val_chi[k][sel])
-                    tot += best_k
-                jbest = np.argmin(tot, axis=1)
-                rows = np.arange(n0)
-                cost = tot[rows, jbest]
-                upd = cost < best_cost[nodes0]
-                gi = nodes0[upd]
-                best_cost[gi] = cost[upd]
-                best_delta[gi] = dref[upd] + shifts[jbest[upd]]
-                for k in range(n_curves):
-                    best_assign[gi, k] = arg_f[k][rows, jbest][upd]
-                    best_f0[gi, k] = val_f0[k][rows, jbest][upd]
-                    best_nv[gi, k] = val_nv[k][rows, jbest][upd]
-                    best_chi[gi, k] = val_chi[k][rows, jbest][upd]
+                        best_k = np.full((n0, n_j), cap[k])
+                        for a1, f1 in enumerate(active):
+                            dk = delta[k, a1][nodes_c]
+                            sel = np.nonzero(np.isfinite(dk) & (np.abs(dk - dref_c) <= tol_f + sig[k0] + sig[k]))[0]
+                            if len(sel) == 0:
+                                continue
+                            chi2, f0v, nv = self._chi2(f1, cv, obs[nodes_c[sel]], dref_c[sel], T0, shifts, dt=dt_h, shift_range=half)
+                            better = chi2 < best_k[sel]
+                            best_k[sel] = np.where(better, chi2, best_k[sel])
+                            arg_f[k][sel] = np.where(better, f1, arg_f[k][sel])
+                            val_f0[k][sel] = np.where(better, f0v, val_f0[k][sel])
+                            val_nv[k][sel] = np.where(better, nv, val_nv[k][sel])
+                            val_chi[k][sel] = np.where(better, chi2, val_chi[k][sel])
+                        tot += best_k
+                    jbest = np.argmin(tot, axis=1)
+                    rows = np.arange(n0)
+                    cost = tot[rows, jbest]
+                    upd = cost < best_cost[nodes_c]
+                    gi = nodes_c[upd]
+                    best_cost[gi] = cost[upd]
+                    best_delta[gi] = dref_c[upd] + shifts[jbest[upd]]
+                    for k in range(n_curves):
+                        best_assign[gi, k] = arg_f[k][rows, jbest][upd]
+                        best_f0[gi, k] = val_f0[k][rows, jbest][upd]
+                        best_nv[gi, k] = val_nv[k][rows, jbest][upd]
+                        best_chi[gi, k] = val_chi[k][rows, jbest][upd]
         stats["nodes_after_prescreen"] = n_prescreened
+        stats["wide_seeds"] = int(n_seeds)
         found = np.isfinite(best_cost)
         best_rms2 = best_cost / n_pts  # robust score used for ranking and the posterior
         stats["t_fine_s"] = round(time.perf_counter() - t_begin, 2)
@@ -473,7 +550,7 @@ class Locator:
             cand.r68_m = float(max(dist[o][min(np.searchsorted(cum, 0.68), len(o) - 1)], sp_f / 2))
             cand.r95_m = float(max(dist[o][min(np.searchsorted(cum, 0.95), len(o) - 1)], sp_f / 2))
             cands.append(cand)
-        cands.sort(key=lambda c: c.rms_hz)
+        cands.sort(key=lambda c: c.score_hz)  # robust score: explaining more curves must win
         stats["t_total_s"] = round(time.perf_counter() - t_begin, 2)
         stats["n_points"] = int(n_pts)
         stats["best_grid_rms_hz"] = round(float(np.nanmin(rms)), 4)  # robust score incl. unexplained curves
@@ -503,7 +580,7 @@ class Locator:
     def locate(self, curves: list[ObservedCurve], T0: float, time_window_s: float, decoys: int = 0) -> LocateResult:
         """`search` plus an optional chance-level test against `decoys` shifted-clock searches."""
         res = self.search(curves, T0, time_window_s)
-        if decoys > 0 and res.candidates:
+        if decoys > 0 and res.candidates and res.verdict != "no_confident_match":
             shifts = self.decoy_shifts(T0, time_window_s, decoys)
             best = [self.search(curves, T0 + sft, time_window_s, refine=False).stats.get("best_grid_rms_hz", np.inf) for sft in shifts]
             res.stats["decoy_shifts_s"] = shifts
@@ -513,9 +590,12 @@ class Locator:
                 n_as_good = sum(b <= real for b in best)
                 res.decoy_p = (1 + n_as_good) / (len(best) + 1)
                 powered = len(best) >= 9  # p < 0.1 is unreachable with fewer decoys
-                if res.verdict != "no_confident_match" and res.decoy_p > 0.1 and (powered or n_as_good > 0):
+                if res.verdict in ("likely", "ambiguous") and res.decoy_p > 0.1 and (powered or n_as_good > 0):
                     res.verdict = "no_confident_match"
                     res.reasons.append(f"not distinguishable from chance ({n_as_good} of {len(best)} decoys matched as well; p = {res.decoy_p:.2f})")
+                elif res.verdict == "likely" and powered:
+                    res.verdict = "confident"
+                    res.reasons.append(f"passed the chance test (p = {res.decoy_p:.2f}, {len(best)} decoys)")
                 elif not powered:
                     res.reasons.append(f"chance-level test is weak: only {len(best)} fair decoys (need 9+ for p < 0.1); none matched as well as the real result")
             else:
@@ -542,8 +622,15 @@ class Locator:
             chi_sum += float(chis[k])
             n_sum += len(curves[k].t)
         rms = math.sqrt(chi_sum / n_sum) if n_sum else float("inf")
+        n_all = sum(len(cv.t) for cv in curves)
+        cap_sum = sum(len(curves[k].t) for k, f in enumerate(assign) if f < 0) * self.cfg.outlier_rms_hz**2
+        score = math.sqrt((chi_sum + cap_sum) / n_all) if n_all else float("inf")
         n_exp = sum(1 for f in assign if f >= 0)
-        return Candidate(lat, lon, float(self.heights.at(lat, lon)), rms, delta, flights, n_exp, len(curves))
+        cand = Candidate(lat, lon, float(self.heights.at(lat, lon)), rms, delta, flights, n_exp, len(curves))
+        cand.score_hz = score
+        cand.n_flights = len({f for f in assign if f >= 0})
+        cand.harmonic_pair = _harmonic_pair(assign, f0s)
+        return cand
 
     def _eval_point(self, lat, lon, curves, assign, T0, delta_c, half=2.0, step=0.1):
         """rms (Hz) over the explained curves, best clock offset, per-curve f0 / valid counts / chi2,
@@ -611,10 +698,12 @@ class Locator:
             reasons.append(f"a matched flight covers only {cover:.0%} of its curve")
         if reasons:
             return "no_confident_match", reasons
-        note = f"{best.n_explained} of {best.n_curves} curves explained"
-        if best.n_explained == 1 and best.n_curves > 1:
-            return "no_confident_match", [f"only {note}: one curve alone can match some flight by chance, and the others match no flight (aircraft without ADS-B, or false ridges)"]
+        note = f"{best.n_explained} of {best.n_curves} curves ({best.n_flights} flight{'s' if best.n_flights != 1 else ''}) explained"
+        if best.n_flights == 1 and best.n_curves > 1 and not best.harmonic_pair:
+            return "no_confident_match", [f"only {note}: a single curve can match some flight by chance, and the rest match no flight (aircraft without ADS-B, or false ridges)"]
         if best.mass < cfg.min_mass:
             others = [c for c in cands[1:] if c.mass > 0.1]
             return "ambiguous", [f"{note}; best candidate holds {best.mass:.0%} of the posterior, {len(others)} other plausible location(s)"]
-        return "confident", [f"{note}, rms {best.rms_hz:.2f} Hz, {best.mass:.0%} of posterior mass within ~{best.r95_m:.0f} m"]
+        if best.n_flights == 1:
+            return "ambiguous", [f"{note}: one aircraft cannot pin a position (left/right of its track and the clock offset stay ambiguous)"]
+        return "likely", [f"{note}, rms {best.rms_hz:.2f} Hz, {best.mass:.0%} of posterior mass within ~{best.r95_m:.0f} m; not tested against chance (use decoys >= 9)"]

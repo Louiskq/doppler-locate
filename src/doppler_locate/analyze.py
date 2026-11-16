@@ -13,10 +13,17 @@ import pyarrow.parquet as pq
 
 from .adsb import LICENSE, AdsbStore, fetch_window, tracks_from_table
 from .audio import SpectrogramConfig, compute_spectrogram, ingest
-from .detect import RidgeConfig, extract_curves
+from .detect import FitConfig, RidgeConfig, extract_curves
 from .physics import CopernicusDEM, speed_of_sound
 from .remote import Remote
-from .search import HeightField, LocateResult, Locator, SearchConfig, curves_from_extraction
+from .search import (
+    HeightField,
+    LocateResult,
+    Locator,
+    SearchConfig,
+    curves_from_extraction,
+    curves_from_ridges,
+)
 from .timeutil import parse_bbox, parse_duration, parse_time
 
 
@@ -37,6 +44,7 @@ class AnalysisRequest:
     decoy_pad: str = "1h"
     explore: bool = False  # allow a single explained curve (slower, weaker evidence)
     sample_rate: int = 8000
+    matching: str = "ridges"  # "ridges" (each ridge on its own) or "groups" (Stage 2 harmonic groups)
 
 
 def _fetch_data(req: AnalysisRequest, t_lo, t_hi, remote: Remote | None, work: Path, say: Callable[[str], None]):
@@ -82,12 +90,24 @@ def analyze(
     say("1/4 audio -> Doppler curves")
     clip = ingest(req.source, out_dir, req.sample_rate)
     spec = compute_spectrogram(clip.samples, clip.sample_rate, SpectrogramConfig())
-    extraction = extract_curves(spec, ridge_cfg=RidgeConfig(snr_threshold=req.snr), c=c)
-    curves = curves_from_extraction(extraction)
-    say(f"  {len(extraction.tracks)} ridges, {len(extraction.fits)} groups, {len(curves)} usable curves ({clip.duration:.0f} s of audio)")
+    extraction = extract_curves(spec, ridge_cfg=RidgeConfig(snr_threshold=req.snr), c=c, fit_groups=req.matching != "ridges")
+    if req.matching == "ridges":
+        hop = float(spec.times[1] - spec.times[0])
+        fit_cfg = FitConfig(c=c, corr_factor=max(1.0, spec.config.win_s / hop), df_hz=float(spec.freqs[1] - spec.freqs[0]))
+        curves = curves_from_ridges(extraction.tracks, fit_cfg)
+    else:
+        curves = curves_from_extraction(extraction)
+    say(f"  {len(extraction.tracks)} ridges, {len(extraction.fits)} groups, {len(curves)} curves for matching ({req.matching}; {clip.duration:.0f} s of audio)")
     summary: dict = {
         "audio": {"file": str(clip.wav_path), "duration_s": clip.duration, "speed_of_sound_mps": c},
         "extraction": extraction.to_dict(),
+        "curves_used": [
+            {"label": c.label, "n_points": len(c.t), "t_start_s": float(c.t.min()), "t_end_s": float(c.t.max()),
+             "hint_t_emit_cpa_s": c.t_emit_cpa, "hint_speed_mps": c.speed, "hint_distance_m": c.distance,
+             "time_sigma_s": c.time_sigma_s, "flags": list(c.flags)}
+            for c in curves
+        ],
+        "matching": req.matching,
         "adsb_license": LICENSE,
     }
     if not curves:

@@ -80,8 +80,9 @@ def test_analyze_end_to_end_with_stubbed_data(world, monkeypatch, tmp_path):
     res, _summary = analyze(req, tmp_path / "out", None, messages.append)
     best = res.candidates[0]
     assert metres(best.lat, best.lon) < 400.0
-    assert res.verdict in ("confident", "ambiguous")
+    assert res.verdict in ("confident", "likely", "ambiguous")
     saved = json.loads((tmp_path / "out" / "analysis.json").read_text())
     assert saved["result"]["candidates"][0]["curves_explained"] >= 2
-    assert "ODbL" in saved["adsb_license"] and saved["extraction"]["curves"]
+    assert "ODbL" in saved["adsb_license"] and saved["extraction"]["tracks"]
+    assert saved["matching"] == "ridges" and saved["curves_used"] and "time_sigma_s" in saved["curves_used"][0]
     assert any("location search" in m for m in messages)

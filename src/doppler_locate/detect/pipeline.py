@@ -39,8 +39,13 @@ def extract_curves(
     c: float = 343.0,
     manual_tracks: list[Track] | None = None,
     auto: bool = True,
+    fit_groups: bool = True,
 ) -> ExtractionResult:
-    """Detect Doppler curves in `spec` and fit each harmonic group."""
+    """Detect Doppler curves in `spec` and fit each harmonic group.
+
+    With `fit_groups=False` only the ridges are detected (no grouping, fitting or absorption), which
+    is all that ridge-level matching needs and is much faster in a crowded scene.
+    """
     z = spec.normalised() if z is None else z
     ridge_cfg = ridge_cfg or RidgeConfig()
     tracks: list[Track] = []
@@ -52,6 +57,8 @@ def extract_curves(
     for m in manual_tracks or []:
         m.id = len(tracks)
         tracks.append(m)
+    if not fit_groups:
+        return ExtractionResult(tracks, [], [], c, notes)
     groups = group_harmonics(tracks, harmonic_cfg) if tracks else []
     hop = float(spec.times[1] - spec.times[0]) if len(spec.times) > 1 else spec.config.hop_s
     fit_cfg = FitConfig(

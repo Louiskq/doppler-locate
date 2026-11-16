@@ -3,7 +3,7 @@
 Estimate where an audio/video recording was made by matching the Doppler curves of passing
 aircraft heard in it against historical ADS-B flight tracks.
 
-Status: **Stage 5 of 7** done (audio -> Doppler curves -> forward model -> ADS-B -> location search).
+Status: **Stage 5 of 7** done, including ridge-level matching (audio -> ridges -> forward model -> ADS-B -> location).
 Stages 6-7 (maps/plots/output polish, validation on real recordings) are next.
 
 ## Quick start
@@ -105,10 +105,25 @@ uv run doppler-locate analyze recording.mp4 --time "2026-11-14T12:00Z" --time-wi
 3. **Refinement** of each posterior mode with Nelder-Mead; **modes**, not grid points, are the candidates,
    each with a share of the posterior and 68 % / 95 % radii. Likelihood is tempered (capped effective
    sample size, 1 Hz noise floor) because model errors are systematic.
-4. **Verdict**: `confident`, `ambiguous` (several plausible locations) or `no_confident_match` (poor fit,
-   a matched flight covering < 70 % of its curve, only one of several curves explained, or, with
-   `--decoys N`, indistinguishable from chance: the search is repeated with the clock window shifted to
-   times where the real flyovers cannot appear, which measures how good a luck-match is).
+4. **Verdict**: `no_confident_match` (poor fit, a matched flight covering < 70 % of its curve, only one
+   of several curves explained, or indistinguishable from chance), `ambiguous` (several plausible
+   locations, or one aircraft only), `likely` (every check passes, but **not tested against chance**) and
+   `confident` (passed a powered chance test). The chance test (`--decoys N`, needs >= 9) repeats the
+   search with the clock window shifted to times where the real flyovers cannot appear, which measures
+   how good a luck-match is. **A good fit alone is not evidence**: free location, clock offset and per-ridge
+   frequency let distractor flights fit one or two curves by chance (seen in the tests), so `search()`
+   never says `confident` without decoys.
+
+**Ridge-level matching (default, `--matching ridges`).** Every detected ridge is matched on its own, so no
+grouping step can scramble overlapping aircraft (the failure of harmonic-ratio grouping in a crowded
+scene). A ridge's unknown harmonic number and source frequency enter only as a product, solved in closed
+form. Hints from a per-ridge straight-line fit are used only if that fit is reliable; **a ridge that is a
+recede tail has an unreliable closest-approach time** (it can be minutes off), so for those the clock offset
+is searched widely, but only on the coarse grid and ranked rather than thresholded (the true location
+ranks #1 of 425 coarse nodes even at 1 km spacing, while 64 % of all nodes score under 8 Hz), seeding the
+fast narrow-window fine pass. The clock offset and along-track position trade off, so seeded nodes shift
+their reference offset by the change in the flight's closest-approach time. `--matching groups` keeps the
+Stage 2 harmonic-group curves.
 
 What the answer looks like depends on how much the data constrain it: with the clock known only to
 +/-W, one curve fixes a *stripe* along the flight track on either side of it (left/right mirror images are
@@ -143,13 +158,14 @@ Nothing large is stored on the machine running the search.
 * ADS-B altitude must be *geometric* (ellipsoidal). Barometric altitude can be off by 100 m or more
   and would bias the distance; the Stage 4 loader must convert or flag it.
 * GLO-30 is a surface model (tree tops, buildings) so ground height is only good to a few metres.
-* **Stage 2 is the weak link in a busy scene** (measured on audio synthesised from the real Edinburgh
-  ADS-B, 600 s, 5 aircraft audible within 8 km): its harmonic grouping merged unrelated ridges and none
-  of its 16 groups matched a real flyover, so the search correctly returned `no_confident_match`. Fed the
-  *true* curves of the same four real flights (with biased speed/distance hints), Stage 5 located the
-  listener to 10 m, recovered the clock offset to 0.1 s and identified all four flights. Next step:
-  match individual ridges to the forward model directly instead of relying on Stage 2's grouped
-  straight-line fits. Single-aircraft scenes work (see above); crowded ones do not yet.
+* **Real-data check (Edinburgh, audio synthesised from real ADS-B, 600 s, 5 aircraft audible within
+  8 km, start time given 77 s wrong, +/-5 min allowed).** Grouped matching failed (Stage 2 merged unrelated
+  ridges; no group matched a real flyover) and correctly returned `no_confident_match`. **Ridge-level
+  matching located the listener to ~3 m, recovered the clock offset (-77.3 s, truth -77.3 s) and
+  identified the flights (4 of 5 ridges explained by 2 flights); verdict `likely`** (no chance test in that
+  run). The reported 68 % / 95 % radii were 4.7 / 9.5 km: wide because the likelihood is deliberately
+  tempered and the clock is only known to +/-5 min. This is audio *synthesised from the same ADS-B
+  model*, so it tests the pipeline, not real acoustics.
 * Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not yet calibrated on
   real recordings**, so treat the credible radii as rough. Wind and refraction are ignored in the search.
 * A recording that contains only one extractable flyover cannot be located (the verdict says so).
