@@ -3,8 +3,8 @@
 Estimate where an audio/video recording was made by matching the Doppler curves of passing
 aircraft heard in it against historical ADS-B flight tracks.
 
-Status: **Stage 5 of 7** done, including ridge-level matching (audio -> ridges -> forward model -> ADS-B -> location).
-Stages 6-7 (maps/plots/output polish, validation on real recordings) are next.
+Status: **Stage 6 of 7** done (audio -> ridges -> forward model -> ADS-B -> location -> report).
+Stage 7 (validation on recordings made at known places) is next.
 
 ## Quick start
 ```bash
@@ -134,6 +134,21 @@ offset. The tool reports that honestly (`ambiguous`, mode masses) rather than pi
 the ADS-B download/filter (3 GB per UTC day, streamed, cached on the VM as Parquet) returns a filtered slice
 (typically < 5 MB), and the DEM (30 MB tiles, on the VM) returns a ~100 m ground-height grid (< 5 MB).
 Nothing large is stored on the machine running the search.
+
+## Stage 6: output (`doppler_locate.output`)
+`analyze` writes, into `--out-dir`:
+* `analysis.json`: the verdict and reasons, ranked candidates (lat/lon, ground height, rms, clock offset,
+  posterior share, 68 % / 95 % radii, and **which flight (callsign / ICAO hex) each curve was matched to**),
+  the curves used, the chance-test result, the search statistics, the ADS-B licence and the limitations.
+* `map.html`: an interactive map (folium / Leaflet) with the posterior heatmap, each candidate with its
+  68 % / 95 % circles and a popup, the matched flight tracks (and, as an optional layer, every aircraft in
+  the data), and a banner with the verdict wording, the reasons and the limitations. The map tiles load from
+  OpenStreetMap when the file is opened in a browser.
+* `match_curves.png`: for candidate #1, each observed ridge (dots) against the curve the forward model
+  predicts for the matched flight (line), with its rms and how much of it the track covers.
+
+When no location can be claimed (`no_confident_match`) the map and JSON say so and show no marker.
+The CLI prints the verdict wording, the ranked candidates and the first caveats.
 
 ## Known limitations (be sceptical of the numbers)
 * The fit assumes a **straight, constant-speed** path and a uniform speed of sound (set `--temp`).

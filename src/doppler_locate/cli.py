@@ -221,13 +221,13 @@ def analyze(
     req = AnalysisRequest(source, time, bbox, time_window, margin_km, pad, instance, temp, snr, fine_m,
                           decoys=decoys, explore=explore, matching=matching)  # fmt: skip
     try:
-        res, _summary = run(req, out_dir, Remote(remote, remote_repo) if remote else None, typer.echo)
+        res, summary = run(req, out_dir, Remote(remote, remote_repo) if remote else None, typer.echo)
     except (IngestError, ValueError, RemoteError) as e:
         typer.secho(f"error: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from e
-    typer.echo(f"\nverdict: {res.verdict}")
-    for r in res.reasons:
-        typer.echo(f"  - {r}")
+    from .output import LIMITATIONS, verdict_summary
+
+    typer.echo("\n" + verdict_summary(res.verdict, res.reasons))
     for i, c in enumerate(res.candidates[:5]):
         who = ", ".join(f"{f['callsign'] or f['icao']}" for f in c.flights if f["explained"])
         typer.echo(
@@ -237,3 +237,8 @@ def analyze(
     if res.decoy_p is not None:
         typer.echo(f"  chance-level test: p = {res.decoy_p:.2f}")
     typer.echo(f"json  : {out_dir / 'analysis.json'}")
+    for name, path in summary.get("outputs", {}).items():
+        typer.echo(f"{name:6s}: {path}")
+    typer.echo("caveats (details in the JSON and the map):")
+    for item in LIMITATIONS[:4]:
+        typer.echo(f"  * {item}")

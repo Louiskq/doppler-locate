@@ -86,3 +86,5 @@ def test_analyze_end_to_end_with_stubbed_data(world, monkeypatch, tmp_path):
     assert "ODbL" in saved["adsb_license"] and saved["extraction"]["tracks"]
     assert saved["matching"] == "ridges" and saved["curves_used"] and "time_sigma_s" in saved["curves_used"][0]
     assert any("location search" in m for m in messages)
+    assert (tmp_path / "out" / "map.html").exists() and (tmp_path / "out" / "match_curves.png").exists()
+    assert saved["outputs"]["map"].endswith("map.html") and saved["limitations"] and saved["best_match_curves"]

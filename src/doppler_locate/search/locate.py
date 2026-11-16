@@ -580,6 +580,9 @@ class Locator:
     def locate(self, curves: list[ObservedCurve], T0: float, time_window_s: float, decoys: int = 0) -> LocateResult:
         """`search` plus an optional chance-level test against `decoys` shifted-clock searches."""
         res = self.search(curves, T0, time_window_s)
+        stale = "; not tested against chance (use decoys >= 9)"
+        if decoys > 0:  # a chance test was requested: drop the 'untested' caveat (the outcome is appended below)
+            res.reasons = [r.replace(stale, "") for r in res.reasons]
         if decoys > 0 and res.candidates and res.verdict != "no_confident_match":
             shifts = self.decoy_shifts(T0, time_window_s, decoys)
             best = [self.search(curves, T0 + sft, time_window_s, refine=False).stats.get("best_grid_rms_hz", np.inf) for sft in shifts]

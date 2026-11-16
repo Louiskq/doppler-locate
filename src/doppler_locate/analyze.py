@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from .adsb import LICENSE, AdsbStore, fetch_window, tracks_from_table
 from .audio import SpectrogramConfig, compute_spectrogram, ingest
 from .detect import FitConfig, RidgeConfig, extract_curves
+from .output import LIMITATIONS, predicted_curves, save_match_plot, write_map
 from .physics import CopernicusDEM, speed_of_sound
 from .remote import Remote
 from .search import (
@@ -114,6 +115,7 @@ def analyze(
         res = LocateResult([], "no_confident_match", ["no usable Doppler curves were extracted from the audio"],
                            (None, None, None), {})  # type: ignore[arg-type]
         summary["result"] = res.to_dict()
+        summary["limitations"] = LIMITATIONS
         (out_dir / "analysis.json").write_text(json.dumps(summary, indent=2))
         return res, summary
 
@@ -135,6 +137,17 @@ def analyze(
     res = locator.locate(curves, t0.timestamp(), w, decoys=req.decoys)
     summary["config"] = asdict(cfg)
     summary["result"] = res.to_dict()
+    summary["limitations"] = LIMITATIONS
+    outputs: dict[str, str] = {}
+    if res.candidates:
+        box = parse_bbox(req.bbox)
+        outputs["map"] = str(write_map(out_dir / "map.html", res, tracks, box))
+        matches = predicted_curves(res.candidates[0], curves, tracks, heights, t0.timestamp(), c)
+        plot = save_match_plot(out_dir / "match_curves.png", matches, title=f"Observed ridges vs predicted curves at candidate #1 ({res.verdict})")
+        if plot:
+            outputs["match_plot"] = str(plot)
+        summary["best_match_curves"] = [{k: m[k] for k in ("label", "flight", "icao", "rms_hz", "coverage")} for m in matches]
+    summary["outputs"] = outputs
     summary["runtime_s"] = round(time.perf_counter() - t_begin, 1)
     (out_dir / "analysis.json").write_text(json.dumps(summary, indent=2, default=float))
     say(f"4/4 done in {summary['runtime_s']} s")
