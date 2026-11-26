@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -18,10 +19,12 @@ from .output import LIMITATIONS, predicted_curves, save_match_plot, write_map
 from .physics import CopernicusDEM, speed_of_sound
 from .remote import Remote
 from .search import (
+    CountryLocator,
     HeightField,
     LocateResult,
     Locator,
     SearchConfig,
+    TileConfig,
     curves_from_extraction,
     curves_from_ridges,
 )
@@ -41,11 +44,13 @@ class AnalysisRequest:
     snr: float = 3.0
     fine_m: float = 200.0
     heights_m: float = 100.0
-    decoys: int = 0
+    decoys: int = 9  # chance-level test (needs >= 9 to be powered); 0 switches it off
     decoy_pad: str = "1h"
     explore: bool = False  # allow a single explained curve (slower, weaker evidence)
     sample_rate: int = 8000
     matching: str = "ridges"  # "ridges" (each ridge on its own) or "groups" (Stage 2 harmonic groups)
+    tile_km: float = 0.0  # > 0: tiled country-scale search with this tile size (and a resumable checkpoint)
+    tile_top: int = 4  # tiles refined in full in a tiled search
 
 
 def _fetch_data(req: AnalysisRequest, t_lo, t_hi, remote: Remote | None, work: Path, say: Callable[[str], None]):
@@ -54,7 +59,7 @@ def _fetch_data(req: AnalysisRequest, t_lo, t_hi, remote: Remote | None, work: P
     if remote is None:
         table, info = fetch_window(t_lo, t_hi, box, req.margin_km, req.instance, AdsbStore(), progress=say)
         dem = CopernicusDEM()
-        heights = HeightField.from_dem(dem, _padded(box, req.margin_km), req.heights_m)
+        heights = HeightField.from_dem(dem, _padded(box, req.margin_km), _heights_spacing(box, req.heights_m))
         return table, heights, info
     say(f"remote {remote.host}: fetching ADS-B (cached on the remote; only the filtered slice is copied back)")
     rpath = remote.temp_path(".parquet")
@@ -66,11 +71,18 @@ def _fetch_data(req: AnalysisRequest, t_lo, t_hi, remote: Remote | None, work: P
     n = remote.fetch(rpath, local)
     say(f"  copied {n / 1e6:.2f} MB")
     hpath = remote.temp_path(".npz")
-    remote.run(["dem-grid", "--bbox", req.bbox, "--spacing-m", str(req.heights_m), "--out", hpath])
+    remote.run(["dem-grid", "--bbox", req.bbox, "--spacing-m", f"{_heights_spacing(box, req.heights_m):.0f}", "--out", hpath])
     hlocal = work / "heights.npz"
     n = remote.fetch(hpath, hlocal)
     say(f"  height grid copied: {n / 1e6:.2f} MB")
     return pq.read_table(local), HeightField.load(hlocal), [{"remote": remote.host}]
+
+
+def _heights_spacing(box, requested_m: float, max_nodes: float = 1.2e7) -> float:
+    """Ground-height grid spacing: as requested, but coarser for a country so the grid stays a manageable size."""
+    s, w, n, e = box
+    area_m2 = (n - s) * 111_200.0 * (e - w) * 111_320.0 * math.cos(math.radians(0.5 * (s + n)))
+    return max(requested_m, math.sqrt(area_m2 / max_nodes))
 
 
 def _padded(box, margin_km):  # heights are only needed over the search bbox itself
@@ -133,8 +145,14 @@ def analyze(
 
     say("3/4 location search")
     cfg = SearchConfig(c=c, fine_m=req.fine_m, min_consistent=1 if req.explore else 0)
-    locator = Locator(tracks, parse_bbox(req.bbox), heights, cfg)
-    res = locator.locate(curves, t0.timestamp(), w, decoys=req.decoys)
+    if req.tile_km > 0:
+        tcfg = TileConfig(tile_km=req.tile_km, top_tiles=req.tile_top)
+        locator = CountryLocator(tracks, parse_bbox(req.bbox), heights, cfg, tcfg, checkpoint=out_dir / "checkpoint.jsonl", progress=say)
+        say(f"  tiled search: {len(locator.tiles)} tiles of ~{req.tile_km:.0f} km (resumable: {out_dir / 'checkpoint.jsonl'})")
+        res = locator.locate(curves, t0.timestamp(), w, decoys=req.decoys)
+    else:
+        locator = Locator(tracks, parse_bbox(req.bbox), heights, cfg)
+        res = locator.locate(curves, t0.timestamp(), w, decoys=req.decoys)
     summary["config"] = asdict(cfg)
     summary["result"] = res.to_dict()
     summary["limitations"] = LIMITATIONS

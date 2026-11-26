@@ -40,7 +40,7 @@ def write_map(
     from folium.plugins import HeatMap
 
     s, w, n, e = bbox
-    m = folium.Map(location=[(s + n) / 2, (w + e) / 2], zoom_start=11, tiles="OpenStreetMap", control_scale=True)
+    m = folium.Map(location=[(s + n) / 2, (w + e) / 2], zoom_start=11 if max(n - s, e - w) < 2.0 else 7, tiles="OpenStreetMap", control_scale=True)
     folium.Rectangle([[s, w], [n, e]], color="#444", weight=1, fill=False, tooltip="search region").add_to(m)
 
     lat, lon, wt = result.heat
@@ -77,8 +77,12 @@ def write_map(
     flights_layer.add_to(m)
 
     others = folium.FeatureGroup(name="all aircraft in the data", show=False)
+    others_box, others_margin = bbox, 0.5
+    if len(tracks) > 400 and result.candidates:  # a country-wide map would be huge: only draw aircraft near the best candidate
+        c0 = result.candidates[0]
+        others_box, others_margin = (c0.lat - 0.75, c0.lon - 1.2, c0.lat + 0.75, c0.lon + 1.2), 0.0
     for tr in tracks:
-        pts = track_latlon(tr, bbox, max_points=150)
+        pts = track_latlon(tr, others_box, margin_deg=others_margin, max_points=150)
         if len(pts) > 1:
             folium.PolyLine(pts, color="#999", weight=1, opacity=0.6, tooltip=str(tr.callsign or tr.icao)).add_to(others)
     others.add_to(m)

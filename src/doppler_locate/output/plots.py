@@ -41,7 +41,7 @@ def predicted_curves(
     return out
 
 
-def save_match_plot(path: Path | str, matches: list[dict], title: str = "", dpi: int = 120) -> Path | None:
+def save_match_plot(path: Path | str, matches: list[dict], title: str = "", dpi: int = 120, good_rms: float = 2.0) -> Path | None:
     """One panel per matched curve: observed ridge points (dots) and the predicted curve (line)."""
     if not matches:
         return None
@@ -53,7 +53,9 @@ def save_match_plot(path: Path | str, matches: list[dict], title: str = "", dpi:
     for ax, mt in zip(axes, matches):
         ax.plot(mt["t"], mt["f_obs"], ".", ms=3, color="#2b83ba", label="observed ridge")
         ax.plot(mt["t"], mt["f_pred"], "-", lw=1.2, color="#d7191c", label="predicted (candidate #1)")
-        ax.set_title(f"{mt['label']} -> {mt['flight']} ({mt['icao']})   rms {mt['rms_hz']:.2f} Hz, {mt['coverage']:.0%} covered", fontsize=9)
+        poor = not (mt["rms_hz"] <= good_rms)
+        ax.set_title(f"{mt['label']} -> {mt['flight']} ({mt['icao']})   rms {mt['rms_hz']:.2f} Hz, {mt['coverage']:.0%} covered" + ("   POOR MATCH (not counted)" if poor else ""),
+                     fontsize=9, color="#d7191c" if poor else "black")
         ax.set_xlabel("audio time (s)")
         ax.set_ylabel("frequency (Hz)")
         ax.legend(fontsize=7, loc="best")

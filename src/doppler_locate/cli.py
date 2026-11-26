@@ -198,7 +198,8 @@ def dem_grid(
 def analyze(
     source: Annotated[str, typer.Argument(help="Audio/video file or URL.")],
     time: Annotated[str, typer.Option(help="Approximate recording start, e.g. 2026-11-14T12:00Z (UTC).")],
-    bbox: Annotated[str, typer.Option(help="Search region 'south,west,north,east' (degrees).")],
+    bbox: Annotated[str | None, typer.Option(help="Search region 'south,west,north,east' (degrees). Or use --country.")] = None,
+    country: Annotated[str | None, typer.Option(help="Search a whole country by code (IE, GB, FR, ...): a tiled search, see --tile-km.")] = None,
     out_dir: Annotated[Path, typer.Option("--out-dir", "-o")] = Path("out"),
     time_window: Annotated[str, typer.Option(help="Uncertainty on --time (+/-), e.g. 5m.")] = "30m",
     remote: Annotated[str | None, typer.Option(help="ssh host that holds the ADS-B/DEM data (e.g. vm).")] = None,
@@ -209,17 +210,33 @@ def analyze(
     temp: Annotated[float, typer.Option(help="Air temperature (deg C).")] = 15.0,
     snr: Annotated[float, typer.Option(help="Ridge detection threshold (robust z).")] = 3.0,
     fine_m: Annotated[float, typer.Option(help="Fine search grid spacing (m).")] = 200.0,
-    decoys: Annotated[int, typer.Option(help="Chance-level test with this many shifted-clock searches.")] = 0,
+    decoys: Annotated[int, typer.Option(help="Chance-level test with this many shifted-clock searches (>= 9 for a powered test; 0 switches it off).")] = 9,
     explore: Annotated[bool, typer.Option(help="Allow a single explained curve (slower, weaker evidence).")] = False,
     matching: Annotated[str, typer.Option(help="ridges (each ridge on its own) or groups (Stage 2 harmonic groups).")] = "ridges",
+    tile_km: Annotated[float, typer.Option(help="Tiled (resumable) search with tiles of this size; default 60 with --country, 0 (off) with --bbox.")] = -1.0,
+    tile_top: Annotated[int, typer.Option(help="Tiles refined in full in a tiled search.")] = 4,
 ) -> None:
     """Estimate where a recording was made from the Doppler curves of passing aircraft."""
+    from .regions import country_bbox
+
+    if (bbox is None) == (country is None):
+        typer.secho("error: give exactly one of --bbox or --country", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    try:
+        if country is not None:
+            bbox = country_bbox(country)
+    except ValueError as e:
+        typer.secho(f"error: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from e
+    assert bbox is not None
+    if tile_km < 0:
+        tile_km = 60.0 if country is not None else 0.0
     from .analyze import AnalysisRequest
     from .analyze import analyze as run
     from .remote import Remote, RemoteError
 
     req = AnalysisRequest(source, time, bbox, time_window, margin_km, pad, instance, temp, snr, fine_m,
-                          decoys=decoys, explore=explore, matching=matching)  # fmt: skip
+                          decoys=decoys, explore=explore, matching=matching, tile_km=tile_km, tile_top=tile_top)  # fmt: skip
     try:
         res, summary = run(req, out_dir, Remote(remote, remote_repo) if remote else None, typer.echo)
     except (IngestError, ValueError, RemoteError) as e:

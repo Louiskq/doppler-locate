@@ -3,8 +3,10 @@
 Estimate where an audio/video recording was made by matching the Doppler curves of passing
 aircraft heard in it against historical ADS-B flight tracks.
 
-Status: **Stage 6 of 7** done (audio -> ridges -> forward model -> ADS-B -> location -> report).
-Stage 7 (validation on recordings made at known places) is next.
+Status: **all 7 stages built.** Audio -> ridges -> forward model -> ADS-B -> location -> report, a
+country-scale tiled search, and validation on real recordings. **It does not yet locate real recordings
+reliably** (see "Stage 7" below): on every real recording tried it either declined to name a place or was
+wrong, and it is built to decline rather than guess. It is a research prototype, not a finished product.
 
 ## Quick start
 ```bash
@@ -90,7 +92,10 @@ uv run doppler-locate fetch-adsb --time "2026-11-14T12:00Z" --time-window 30m --
 ```bash
 # on the machine doing the search (e.g. a laptop); the big data stays on the VM
 uv run doppler-locate analyze recording.mp4 --time "2026-11-14T12:00Z" --time-window 5m \
-    --bbox "55.85,-3.60,56.00,-3.20" --remote vm --decoys 8 -o out/
+    --bbox "55.85,-3.60,56.00,-3.20" --remote vm -o out/
+# a whole country (tiled, resumable; see "Country-scale search")
+uv run doppler-locate analyze recording.m4a --time "2026-11-18T11:19Z" --time-window 60s \
+    --country IE --remote vm -o out/ireland
 ```
 1. **Coarse pass.** For every flight and every node of a ~1 km grid the geometric closest approach gives
    (distance, time, speed). A (flight, node) pair is plausible for a curve if these match the curve's
@@ -107,12 +112,19 @@ uv run doppler-locate analyze recording.mp4 --time "2026-11-14T12:00Z" --time-wi
    sample size, 1 Hz noise floor) because model errors are systematic.
 4. **Verdict**: `no_confident_match` (poor fit, a matched flight covering < 70 % of its curve, only one
    of several curves explained, or indistinguishable from chance), `ambiguous` (several plausible
-   locations, or one aircraft only), `likely` (every check passes, but **not tested against chance**) and
-   `confident` (passed a powered chance test). The chance test (`--decoys N`, needs >= 9) repeats the
-   search with the clock window shifted to times where the real flyovers cannot appear, which measures
-   how good a luck-match is. **A good fit alone is not evidence**: free location, clock offset and per-ridge
-   frequency let distractor flights fit one or two curves by chance (seen in the tests), so `search()`
-   never says `confident` without decoys.
+   locations, or only one aircraft matched well), `likely` (every check passes, >= 2 flights matched well,
+   but **not tested against chance**) and
+   `confident` (passed a powered chance test). The chance test (`--decoys N`, **on by default with 9**;
+   needs >= 9 to be able to reach p < 0.1, `0` switches it off) repeats the search with the clock window
+   shifted to times where the real flyovers cannot appear, which measures how good a luck-match is.
+   **A good fit alone is not evidence**: free location, clock offset and per-ridge frequency let
+   distractor flights fit one or two curves by chance (seen in the tests and on real recordings; a
+   `likely` verdict without the chance test was wrong three times), so `search()` never says `confident`
+   without decoys.
+5. **The clock window is enforced.** `--time` +/- `--time-window` is the stated uncertainty of the recording
+   start; no candidate may need a clock offset outside it (plus 6 s). Before this, ridges with an unreliable
+   closest-approach time were allowed offsets of window + 150 s, which produced candidates needing the
+   recording to start 90 s outside the stated window.
 
 **Ridge-level matching (default, `--matching ridges`).** Every detected ridge is matched on its own, so no
 grouping step can scramble overlapping aircraft (the failure of harmonic-ratio grouping in a crowded
@@ -135,6 +147,31 @@ the ADS-B download/filter (3 GB per UTC day, streamed, cached on the VM as Parqu
 (typically < 5 MB), and the DEM (30 MB tiles, on the VM) returns a ~100 m ground-height grid (< 5 MB).
 Nothing large is stored on the machine running the search.
 
+## Country-scale search (`doppler_locate.search.country`, `--country` / `--tile-km`)
+`--country IE` (or `--bbox` of any size with `--tile-km 60`) runs the same physics tile by tile instead of
+over one box. Rough per-country boxes are in `doppler_locate/regions.py`; they are boxes, not borders.
+1. The region is cut into overlapping tiles (~60 km, searched 12 km beyond their edges).
+2. **Flight-first pruning.** A tile only considers aircraft that were airborne at about the right time and
+   came within audible reach (40 km, or the curves' own distance bound if smaller). Most tiles have nothing
+   plausible and are dismissed at once.
+3. **Quick scan** of every surviving tile (coarse -> fine grid, no refinement). Each result is appended to
+   `checkpoint.jsonl` in the output directory, keyed by a signature of the data, curves and settings, so an
+   interrupted run resumes where it stopped and a changed problem never reuses stale results.
+4. The best few tiles (`--tile-top`) are refined in full. Another region that fits nearly as well (within 20 %
+   plus the 1 Hz model-error floor, at least 15 km away) is reported as a **rival** and turns `likely`
+   into `ambiguous`.
+5. **The chance test searches the same area.** Searching a country gives chance more places to produce
+   a good fit than searching a town, so each decoy repeats the whole-region scan with a shifted clock and the
+   best score anywhere is compared with the real one.
+
+Limits: tiles are scored with the same uncalibrated machinery as a single box, aircraft farther than the
+reach are ignored, the height grid is coarsened for big regions (>= ~12 M nodes), and a country run costs
+roughly (tiles with aircraft) x (1 + decoys) quick scans. The 7 country tests use synthetic worlds.
+**Real run:** `recording2.m4a` over all of Ireland (48 tiles, 9 region-wide decoys, 93 minutes on a laptop with the
+data on the VM) narrowed 48 tiles to the four overlapping ones around Dublin (about 1.77 Hz against 3-5 Hz
+elsewhere) and returned the same candidates as the Dublin-box run: `no_confident_match`, p = 0.30 (2 of 9
+decoys fit as well), top candidate 11 km from the real spot.
+
 ## Stage 6: output (`doppler_locate.output`)
 `analyze` writes, into `--out-dir`:
 * `analysis.json`: the verdict and reasons, ranked candidates (lat/lon, ground height, rms, clock offset,
@@ -149,6 +186,28 @@ Nothing large is stored on the machine running the search.
 
 When no location can be claimed (`no_confident_match`) the map and JSON say so and show no marker.
 The CLI prints the verdict wording, the ranked candidates and the first caveats.
+
+## Stage 7: validation on real recordings
+All of this was run; none of it located a real recording correctly.
+* **Own recording (`recording2.m4a`, a phone recording in west Dublin, 2026-11-18 ~11:19 UTC).** Searching a Dublin box with the clock known to +/-60 s: the first
+  runs returned `ambiguous` with the best candidate ~19-21 km from the real spot, and it needed a recording
+  start 70-92 s outside the stated window. With the clock window enforced and the chance test on by default
+  the result is `no_confident_match` (p = 0.20; 1 of 9 decoys fit as well). The top candidate is 11.3 km
+  away (63 % of the posterior); a 4.6 km candidate holds 18 %. **The 95 % radius of the top candidate was
+  6.9 km and the real miss was 11 km: the radii are not calibrated.** The recording is probably
+  dominated by machinery or ventilation tones with slow wobble, which the ridge tracker mistakes for
+  distant-aircraft curves; the tool does not yet reject them (a persistence-based filter did not separate
+  them from real aircraft ridges, so none was shipped).
+* **Eclipse Soundscapes (public, Zenodo, CC BY 4.0, AudioMoth WAVs with UTC filenames and published site
+  coordinates): 11 windows at 5 sites near airports.** No confident results. One window produced a false
+  `likely`, which the chance test caught. Nothing here shows the method working on real sound.
+* **Other public sets:** Livermore smartphone passages and AeroSonicDB exist; neither has been run.
+* **Comparison with DOPPLERGEIST** (a separate public project, PolyForm Noncommercial 1.0.0; installed
+  only for personal testing, nothing copied): on `recording2.m4a` its detector (which decodes to 4 kHz)
+  reported `no_supported_events`. This says nothing about it on recordings it is designed for.
+
+What would settle whether the method works: a 15-20 minute outdoor recording near a flight path with the
+exact spot and UTC start time, ideally several, then tuning the ridge filter and calibrating the radii on them.
 
 ## Known limitations (be sceptical of the numbers)
 * The fit assumes a **straight, constant-speed** path and a uniform speed of sound (set `--temp`).
@@ -176,13 +235,24 @@ The CLI prints the verdict wording, the ranked candidates and the first caveats.
 * **Real-data check (Edinburgh, audio synthesised from real ADS-B, 600 s, 5 aircraft audible within
   8 km, start time given 77 s wrong, +/-5 min allowed).** Grouped matching failed (Stage 2 merged unrelated
   ridges; no group matched a real flyover) and correctly returned `no_confident_match`. **Ridge-level
-  matching located the listener to ~3 m, recovered the clock offset (-77.3 s, truth -77.3 s) and
-  identified the flights (4 of 5 ridges explained by 2 flights); verdict `likely`** (no chance test in that
-  run). The reported 68 % / 95 % radii were 4.7 / 9.5 km: wide because the likelihood is deliberately
-  tempered and the clock is only known to +/-5 min. This is audio *synthesised from the same ADS-B
-  model*, so it tests the pipeline, not real acoustics.
-* Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not yet calibrated on
-  real recordings**, so treat the credible radii as rough. Wind and refraction are ignored in the search.
+  matching put the listener within ~20 m of the truth and recovered the clock offset (-77.2 s, truth
+  -77.3 s).** Be precise about the evidence: three ridges matched the true aircraft (EAI52NE) at 0.28-0.37 Hz,
+  and their source-frequency products are in the ratio 2:3:4 (real harmonics). A fourth short ridge was
+  matched to a different, distant flight at 2.7 Hz: **not a real match** (the plot shows it). Earlier
+  versions counted it as a second flight and called the result `confident`; now only curves that fit
+  within 2 Hz count toward the number of matched flights, so this run is one well-matched aircraft, which
+  by design cannot pin a position on its own. The result is a correct location backed by one aircraft and
+  a decoy test, not by two independent flights. This is audio *synthesised from the same ADS-B model*, so
+  it tests the pipeline, not real acoustics.
+* Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not calibrated**: on the
+  one real recording with a known spot the best candidate was ~11-20 km away against a 95 % radius of 3-8 km.
+  Treat the radii as statistical only. Wind and refraction are ignored in the search.
+* **Machinery, ventilation and other steady tones with a slow wobble can be mistaken for the Doppler curve
+  of a distant aircraft.** The tool does not yet reject them; the chance test is the only guard.
 * A recording that contains only one extractable flyover cannot be located (the verdict says so).
-* Validated on synthetic signals and on audio synthesised from real ADS-B tracks; real recordings
-  made at known places are still to come.
+* Validated on synthetic signals and on audio synthesised from real ADS-B tracks. On real recordings
+  (Stage 7 above) it has so far declined or been wrong, never right.
+
+## Data and licences
+ADS-B history is from adsb.lol (ODbL); keep that attribution on anything derived from it. Ground heights are
+Copernicus GLO-30 with EGM2008. The Eclipse Soundscapes recordings used for testing are CC BY 4.0.

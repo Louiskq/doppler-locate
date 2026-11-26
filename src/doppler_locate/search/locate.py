@@ -87,6 +87,7 @@ class SearchConfig:
     dist_tol: float = 2.5  # accept d_flight / d_fit within [1/x, x]
     delta_slack_s: float = 6.0  # allowance on closest-approach time (fit error)
     time_consistency_s: float = 6.0  # allowance on the shared clock offset between curves
+    clock_slack_s: float = 6.0  # the fitted clock offset must lie within the stated time window plus this
     shift_range_s: float = 6.0
     shift_step_s: float = 0.25
     dt_grid_s: float = 0.1
@@ -106,6 +107,7 @@ class SearchConfig:
     n_eff_cap: float = 20.0  # model errors are systematic and do not average down: temper the posterior
     n_candidates: int = 8
     refine: bool = True
+    good_match_rms_hz: float = 2.0  # a curve counts toward the number of matched flights only if it fits this well
     max_rms_hz: float = 3.0  # explained curves worse than this => "no confident match"
     outlier_rms_hz: float = 8.0  # an unexplained curve costs this rms; a curve fitting worse is left unexplained
     min_consistent: int = 0  # curves that must share a flight + clock offset for a node to survive (0 = auto: 2 if there are 2+ curves, else 1)
@@ -198,7 +200,8 @@ class Candidate:
     n_explained: int = 0
     n_curves: int = 0
     score_hz: float = float("inf")  # robust score: rms over ALL curves, unexplained ones at the outlier cost (ranking key)
-    n_flights: int = 0  # distinct flights among the explained curves
+    n_flights: int = 0  # distinct flights whose curve fits WELL (rms <= good_match_rms_hz); poor matches do not count
+    n_good: int = 0  # curves that fit well
     harmonic_pair: bool = False  # two explained curves of one flight have an integer frequency ratio
     mass: float = 0.0  # share of the posterior held by this candidate's mode
     r68_m: float = float("nan")
@@ -210,7 +213,7 @@ class Candidate:
             "lat": self.lat, "lon": self.lon, "ground_height_m": self.ground_height_m,
             "rms_hz": self.rms_hz, "clock_offset_s": self.delta_s, "flights": self.flights,
             "curves_explained": self.n_explained, "curves_total": self.n_curves,
-            "score_hz": self.score_hz, "flights_explained": self.n_flights, "harmonic_pair": self.harmonic_pair,
+            "score_hz": self.score_hz, "flights_matched_well": self.n_flights, "curves_matched_well": self.n_good, "harmonic_pair": self.harmonic_pair,
             "posterior_mass": self.mass, "radius_68_m": self.r68_m, "radius_95_m": self.r95_m,
             "refined": self.refined,
         }  # fmt: skip
@@ -231,6 +234,50 @@ class LocateResult:
             "candidates": [c.to_dict() for c in self.candidates],
             "decoy_p_value": self.decoy_p, "stats": self.stats,
         }  # fmt: skip
+
+
+# ----------------------------------------------------------------------------- chance level
+
+
+def decoy_shifts(tracks: list[AircraftTrack], T0: float, W: float, n: int) -> list[float]:
+    """Time shifts (s) that move the clock window past the real one, only where the loaded
+    ADS-B data cover a comparable amount of traffic (otherwise a decoy would be unfairly easy)."""
+
+    def coverage(t_lo: float, t_hi: float) -> float:
+        return float(sum(max(0.0, min(t.t[-1], t_hi) - max(t.t[0], t_lo)) for t in tracks))
+
+    base = coverage(T0 - W, T0 + W)
+    step = 2 * W + 120.0
+    shifts: list[float] = []
+    for m in range(1, 40):
+        for sign in (1, -1):
+            sft = sign * m * step
+            if base > 0 and coverage(T0 + sft - W, T0 + sft + W) >= 0.5 * base:
+                shifts.append(sft)
+            if len(shifts) >= n:
+                return shifts
+    return shifts
+
+
+def apply_chance_test(res: LocateResult, real: float, shifts: list[float], best: list[float]) -> None:
+    """Compare the real search's best score with those of shifted-clock decoy searches (same data,
+    wrong time) and update the verdict in place. Lower scores are better."""
+    res.stats["decoy_shifts_s"] = shifts
+    res.stats["decoy_best_rms_hz"] = [float(b) for b in best]
+    if not best:
+        res.reasons.append("chance-level test skipped: the loaded ADS-B window is too short for decoys")
+        return
+    n_as_good = sum(b <= real for b in best)
+    res.decoy_p = (1 + n_as_good) / (len(best) + 1)
+    powered = len(best) >= 9  # p < 0.1 is unreachable with fewer decoys
+    if res.verdict in ("likely", "ambiguous") and res.decoy_p > 0.1 and (powered or n_as_good > 0):
+        res.verdict = "no_confident_match"
+        res.reasons.append(f"not distinguishable from chance ({n_as_good} of {len(best)} decoys matched as well; p = {res.decoy_p:.2f})")
+    elif res.verdict == "likely" and powered:
+        res.verdict = "confident"
+        res.reasons.append(f"passed the chance test (p = {res.decoy_p:.2f}, {len(best)} decoys)")
+    elif not powered:
+        res.reasons.append(f"chance-level test is weak: only {len(best)} fair decoys (need 9+ for p < 0.1); none matched as well as the real result")
 
 
 def _harmonic_pair(assign, f0s, tol: float = 0.03) -> bool:
@@ -265,13 +312,16 @@ class Locator:
         heights: HeightField,
         cfg: SearchConfig | None = None,
         progress=None,
+        geoms: list[TrackGeometry] | None = None,
     ):
         self.cfg = cfg or SearchConfig()
         self.bbox, self.heights, self.say = bbox, heights, progress or (lambda m: None)
         if not heights.covers(bbox):
             raise ValueError("the height field does not cover the search bbox")
         self.tracks = tracks
-        self.geoms = [TrackGeometry(t) for t in tracks]
+        if geoms is not None and len(geoms) != len(tracks):
+            raise ValueError("geoms must match tracks one-to-one")
+        self.geoms = geoms if geoms is not None else [TrackGeometry(t) for t in tracks]  # shareable: building them is slow
 
     # ---- gating
     def _gate(self, curve: ObservedCurve, d, t, v, T0, W, slack_m):
@@ -329,6 +379,8 @@ class Locator:
         need = cfg.min_consistent if cfg.min_consistent > 0 else (2 if len(curves) >= 2 else 1)
         need = max(1, min(need, len(curves)))
         n_curves, W = len(curves), float(time_window_s)
+        clock_lim = W + cfg.clock_slack_s  # the recording clock is only trusted to the stated window
+        self._clock_lim = clock_lim
         s, w, n, e = self.bbox
         area = (n - s) * KM_PER_DEG_LAT * 1000.0 * (e - w) * 111320.0 * math.cos(math.radians(0.5 * (s + n)))
 
@@ -414,6 +466,7 @@ class Locator:
                         continue
                     dref_c = delta_c[k0, f0][nc]
                     chi_c, _, _ = self._chi2(f0, curves[k0], cobs[nc], dref_c, T0, shifts_w, dt=cfg.wide_dt_s, shift_range=half_w)
+                    chi_c = np.where(np.abs(dref_c[:, None] + shifts_w[None, :]) <= clock_lim, chi_c, np.inf)
                     cmin = np.min(np.where(np.isfinite(chi_c), chi_c, np.inf), axis=1)
                     if not np.isfinite(cmin).any() or cmin.min() >= cap[k0]:
                         continue
@@ -488,6 +541,7 @@ class Locator:
                             val_nv[k][sel] = np.where(better, nv, val_nv[k][sel])
                             val_chi[k][sel] = np.where(better, chi2, val_chi[k][sel])
                         tot += best_k
+                    tot = np.where(np.abs(dref_c[:, None] + shifts[None, :]) <= clock_lim, tot, np.inf)
                     jbest = np.argmin(tot, axis=1)
                     rows = np.arange(n0)
                     cost = tot[rows, jbest]
@@ -559,23 +613,8 @@ class Locator:
         return LocateResult(cands, verdict, reasons, (node_lat[heat_mask], node_lon[heat_mask], wgt[heat_mask]), stats)
 
     # ---- chance level
-    def _coverage(self, t_lo: float, t_hi: float) -> float:
-        return float(sum(max(0.0, min(t.t[-1], t_hi) - max(t.t[0], t_lo)) for t in self.tracks))
-
     def decoy_shifts(self, T0: float, W: float, n: int) -> list[float]:
-        """Time shifts (s) that move the clock window past the real one, only where the loaded
-        ADS-B data cover a comparable amount of traffic (otherwise a decoy would be unfairly easy)."""
-        base = self._coverage(T0 - W, T0 + W)
-        step = 2 * W + 120.0
-        shifts: list[float] = []
-        for m in range(1, 40):
-            for sign in (1, -1):
-                sft = sign * m * step
-                if base > 0 and self._coverage(T0 + sft - W, T0 + sft + W) >= 0.5 * base:
-                    shifts.append(sft)
-                if len(shifts) >= n:
-                    return shifts
-        return shifts
+        return decoy_shifts(self.tracks, T0, W, n)
 
     def locate(self, curves: list[ObservedCurve], T0: float, time_window_s: float, decoys: int = 0) -> LocateResult:
         """`search` plus an optional chance-level test against `decoys` shifted-clock searches."""
@@ -586,23 +625,7 @@ class Locator:
         if decoys > 0 and res.candidates and res.verdict != "no_confident_match":
             shifts = self.decoy_shifts(T0, time_window_s, decoys)
             best = [self.search(curves, T0 + sft, time_window_s, refine=False).stats.get("best_grid_rms_hz", np.inf) for sft in shifts]
-            res.stats["decoy_shifts_s"] = shifts
-            res.stats["decoy_best_rms_hz"] = [float(b) for b in best]
-            if best:
-                real = res.stats["best_grid_rms_hz"]
-                n_as_good = sum(b <= real for b in best)
-                res.decoy_p = (1 + n_as_good) / (len(best) + 1)
-                powered = len(best) >= 9  # p < 0.1 is unreachable with fewer decoys
-                if res.verdict in ("likely", "ambiguous") and res.decoy_p > 0.1 and (powered or n_as_good > 0):
-                    res.verdict = "no_confident_match"
-                    res.reasons.append(f"not distinguishable from chance ({n_as_good} of {len(best)} decoys matched as well; p = {res.decoy_p:.2f})")
-                elif res.verdict == "likely" and powered:
-                    res.verdict = "confident"
-                    res.reasons.append(f"passed the chance test (p = {res.decoy_p:.2f}, {len(best)} decoys)")
-                elif not powered:
-                    res.reasons.append(f"chance-level test is weak: only {len(best)} fair decoys (need 9+ for p < 0.1); none matched as well as the real result")
-            else:
-                res.reasons.append("chance-level test skipped: the loaded ADS-B window is too short for decoys")
+            apply_chance_test(res, res.stats["best_grid_rms_hz"], shifts, best)
         return res
 
     # ---- helpers
@@ -624,6 +647,9 @@ class Locator:
                             "f0_hz": float(f0s[k]), "coverage": float(nvs[k] / len(curves[k].t)), "explained": True})  # fmt: skip
             chi_sum += float(chis[k])
             n_sum += len(curves[k].t)
+            rms_k = math.sqrt(float(chis[k]) / len(curves[k].t))
+            flights[-1]["rms_hz"] = rms_k
+            flights[-1]["good"] = rms_k <= self.cfg.good_match_rms_hz
         rms = math.sqrt(chi_sum / n_sum) if n_sum else float("inf")
         n_all = sum(len(cv.t) for cv in curves)
         cap_sum = sum(len(curves[k].t) for k, f in enumerate(assign) if f < 0) * self.cfg.outlier_rms_hz**2
@@ -631,8 +657,10 @@ class Locator:
         n_exp = sum(1 for f in assign if f >= 0)
         cand = Candidate(lat, lon, float(self.heights.at(lat, lon)), rms, delta, flights, n_exp, len(curves))
         cand.score_hz = score
-        cand.n_flights = len({f for f in assign if f >= 0})
-        cand.harmonic_pair = _harmonic_pair(assign, f0s)
+        good = [f if (f >= 0 and fl.get("good")) else -1 for f, fl in zip(assign, flights)]
+        cand.n_good = sum(1 for g in good if g >= 0)
+        cand.n_flights = len({g for g in good if g >= 0})
+        cand.harmonic_pair = _harmonic_pair(good, f0s)
         return cand
 
     def _eval_point(self, lat, lon, curves, assign, T0, delta_c, half=2.0, step=0.1):
@@ -673,13 +701,13 @@ class Locator:
             la, lo = lat0 + p[1] / ky, lon0 + p[0] / kx
             r, dl, _, _, _ = self._eval_point(la, lo, curves, assign, T0, state["delta"])
             state["delta"] = 0.5 * state["delta"] + 0.5 * dl  # follow the clock offset
-            return r
+            return r + 10.0 * max(0.0, abs(dl) - getattr(self, "_clock_lim", np.inf))  # stay inside the stated window
 
         res = minimize(fun, [0.0, 0.0], method="Nelder-Mead",
                        options={"initial_simplex": np.array([[0, 0], [spacing_m / 2, 0], [0, spacing_m / 2]]), "xatol": 0.5, "fatol": 1e-4, "maxiter": 120})  # fmt: skip
         la, lo = lat0 + res.x[1] / ky, lon0 + res.x[0] / kx
         r, dl, f0s, nvs, chis = self._eval_point(la, lo, curves, assign, T0, state["delta"])
-        if r > cand.rms_hz:  # keep the grid result if the optimiser did not improve it
+        if r > cand.rms_hz or abs(dl) > getattr(self, "_clock_lim", np.inf):  # keep the grid result if the optimiser did not improve it
             return cand
         out = self._candidate(curves, assign, la, lo, dl, chis, f0s, nvs)
         out.refined = True
@@ -694,6 +722,8 @@ class Locator:
         explained = [f for f in best.flights if f["explained"]]
         if not explained:
             return "no_confident_match", ["no curve is explained by any flight"]
+        if best.n_good == 0:
+            return "no_confident_match", [f"no curve fits well (best rms {best.rms_hz:.2f} Hz; a good match is <= {cfg.good_match_rms_hz} Hz)"]
         if best.rms_hz > cfg.max_rms_hz:
             reasons.append(f"the explained curves fit poorly (rms {best.rms_hz:.2f} Hz > {cfg.max_rms_hz} Hz)")
         cover = min(f["coverage"] for f in explained)
@@ -701,12 +731,14 @@ class Locator:
             reasons.append(f"a matched flight covers only {cover:.0%} of its curve")
         if reasons:
             return "no_confident_match", reasons
-        note = f"{best.n_explained} of {best.n_curves} curves ({best.n_flights} flight{'s' if best.n_flights != 1 else ''}) explained"
+        poor = best.n_explained - best.n_good
+        note = (f"{best.n_good} of {best.n_curves} curves matched well ({best.n_flights} flight{'s' if best.n_flights != 1 else ''})"
+                + (f", {poor} more only roughly (> {cfg.good_match_rms_hz} Hz) and not counted" if poor else ""))
         if best.n_flights == 1 and best.n_curves > 1 and not best.harmonic_pair:
             return "no_confident_match", [f"only {note}: a single curve can match some flight by chance, and the rest match no flight (aircraft without ADS-B, or false ridges)"]
+        if best.n_flights == 1:
+            return "ambiguous", [f"{note}: one aircraft cannot pin a position (left/right of its track and the clock offset stay ambiguous)"]
         if best.mass < cfg.min_mass:
             others = [c for c in cands[1:] if c.mass > 0.1]
             return "ambiguous", [f"{note}; best candidate holds {best.mass:.0%} of the posterior, {len(others)} other plausible location(s)"]
-        if best.n_flights == 1:
-            return "ambiguous", [f"{note}: one aircraft cannot pin a position (left/right of its track and the clock offset stay ambiguous)"]
         return "likely", [f"{note}, rms {best.rms_hz:.2f} Hz, {best.mass:.0%} of posterior mass within ~{best.r95_m:.0f} m; not tested against chance (use decoys >= 9)"]

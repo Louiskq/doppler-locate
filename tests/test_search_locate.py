@@ -124,3 +124,28 @@ def test_a_single_flight_matched_by_two_harmonic_ridges_is_not_dismissed_as_chan
     best = res.candidates[0]
     assert best.n_flights == 1 and best.harmonic_pair  # same flight, h ratio 2: not a coincidence
     assert res.verdict == "ambiguous"  # but one aircraft alone still cannot pin a position
+
+
+def test_a_poorly_fitting_curve_is_not_counted_as_a_matched_flight(world):
+    """Regression (seen on real data): a 2.7 Hz match of a short ridge to a far jet counted as a second
+    flight and lifted the verdict; only curves that fit well may count."""
+    truth, _, curves = world
+    loc = make_locator(truth)
+    a_good, a_ok, a_bad = 0, 1, 2
+    chis = np.array([len(curves[0].t) * 0.3**2, len(curves[1].t) * 0.3**2, len(curves[2].t) * 2.7**2])
+    cand = loc._candidate(curves, [a_good, a_ok, a_bad], LAT0, LON0, DELTA_TRUE, chis, np.array([143.0, 227.0, 311.0]), np.array([len(c.t) for c in curves]))
+    assert cand.n_explained == 3 and cand.n_good == 2 and cand.n_flights == 2
+    assert [f["good"] for f in cand.flights] == [True, True, False]
+    one_good = loc._candidate(curves, [a_good, a_ok, a_bad], LAT0, LON0, DELTA_TRUE, np.array([len(curves[0].t) * 0.3**2, len(curves[1].t) * 3.0**2, len(curves[2].t) * 2.7**2]), np.array([143.0, 227.0, 311.0]), np.array([len(c.t) for c in curves]))
+    assert one_good.n_flights == 1 and one_good.n_good == 1  # only one aircraft fits well
+
+
+def test_fitted_clock_offset_stays_inside_the_stated_time_window(world):
+    # the real offset is +12 s; with the clock trusted to only +/-5 s (+6 s slack) no candidate may need more
+    truth, distractors, curves = world
+    loc = make_locator(truth + distractors)
+    res = loc.search(curves, T0, 5.0)
+    lim = 5.0 + loc.cfg.clock_slack_s
+    assert all(abs(c.delta_s) <= lim + 1e-6 for c in res.candidates), [c.delta_s for c in res.candidates]
+    # ... and the same data with an honest window finds the true offset (existing test), so the limit is what bites
+    assert not res.candidates or res.candidates[0].delta_s != pytest.approx(DELTA_TRUE, abs=0.5)

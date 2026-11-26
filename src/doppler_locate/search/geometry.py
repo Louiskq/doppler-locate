@@ -102,6 +102,17 @@ class HeightField:
         s, w, n, e = bbox
         return self.lat[0] <= s and self.lat[-1] >= n and self.lon[0] <= w and self.lon[-1] >= e
 
+    def subset(self, bbox: tuple[float, float, float, float]) -> HeightField:
+        """The part of the field covering `bbox` (plus one node of margin). Shares memory with the parent."""
+        s, w, n, e = bbox
+        if not self.covers(bbox):
+            raise ValueError("the height field does not cover the requested bbox")
+        i0 = max(int(np.searchsorted(self.lat, s, side="right")) - 2, 0)
+        i1 = min(int(np.searchsorted(self.lat, n, side="left")) + 1, len(self.lat) - 1)
+        j0 = max(int(np.searchsorted(self.lon, w, side="right")) - 2, 0)
+        j1 = min(int(np.searchsorted(self.lon, e, side="left")) + 1, len(self.lon) - 1)
+        return HeightField(self.lat[i0 : i1 + 1], self.lon[j0 : j1 + 1], self.h[i0 : i1 + 1, j0 : j1 + 1])
+
 
 def observer_positions(lat, lon, heights: HeightField, ear_height_m: float = 1.5) -> np.ndarray:
     return geodetic_to_ecef(lat, lon, heights.at(lat, lon) + ear_height_m)

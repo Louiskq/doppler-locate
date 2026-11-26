@@ -13,7 +13,10 @@ LIMITATIONS = [
     "than aircraft passed."),
     ("A rough recording time and a search region are required to keep the search tractable; the clock offset trades off "
     "against position along a flight track, so with the time known only to +/-W one aircraft gives a stripe, not a point."),
-    "Radii are conservative estimates from a tempered likelihood and are not yet calibrated on real recordings.",
+    ("Radii are statistical only and NOT calibrated: on the one real recording with a known site, the best candidate was "
+    "~20 km away while its 95% radius was 3-8 km. Treat a radius as a lower bound, not a guarantee."),
+    ("Steady machinery or ventilation tones with a slow wobble can be mistaken for distant-aircraft Doppler curves; the "
+    "tool does not yet reject them, so look at the plots before trusting a result."),
     "A good fit alone is not evidence: a result is only called 'confident' after it passes the chance (decoy) test.",
 ]
 
