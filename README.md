@@ -271,6 +271,14 @@ exact spot and UTC start time, ideally several, then tuning the ridge filter and
   Treat the radii as statistical only. Wind and refraction are ignored in the search.
 * **Machinery, ventilation and other steady tones with a slow wobble can be mistaken for the Doppler curve
   of a distant aircraft.** The tool does not yet reject them; the chance test is the only guard.
+* **Real ADS-B tracks are noisier than the model assumes.** The Doppler curve is predicted from the track's
+  positions and velocities, interpolated exactly. On the Livermore passage N748SP, glitchy velocity
+  fields and a few metres of position jitter put spurious 5-10 % wiggles into the predicted frequency
+  curve, which the real sound does not show. Fitting the dataset's own frequency track, a smoothing spline
+  through the positions (about 2-7 m residual) cut the rms for that passage from 10.2 to 5.7 Hz and
+  made little or no difference for the other three (3.65 to 3.21, 3.25 to 3.23, 13.5 to 13.1 Hz).
+  Smoothing is not in the tool: it was not shown to change any search result, because the extractor
+  gave that passage only one ridge. One passage (N814SR) still fits at 13 Hz for a reason I have not found.
 * A recording that contains only one extractable flyover cannot be located (the verdict says so).
 * Validated on synthetic signals and on audio synthesised from real ADS-B tracks. On real recordings
   (Stage 7 above) it has so far declined or been wrong, never right.
