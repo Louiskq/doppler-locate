@@ -201,7 +201,29 @@ All of this was run; none of it located a real recording correctly.
 * **Eclipse Soundscapes (public, Zenodo, CC BY 4.0, AudioMoth WAVs with UTC filenames and published site
   coordinates): 11 windows at 5 sites near airports.** No confident results. One window produced a false
   `likely`, which the chance test caught. Nothing here shows the method working on real sound.
-* **Other public sets:** Livermore smartphone passages and AeroSonicDB exist; neither has been run.
+* **Livermore smartphone passages (Zenodo 23424278, CC BY 4.0; phone recordings of single aircraft passes
+  with an ADS-B KML and the authors' own frequency tracks).** The dataset states no recorder position, so
+  I triangulated one from the passages' own closest-approach geometry: 37.6632 N, 121.7818 W, ground about
+  152.7 m above mean sea level, with about 2 m residual. Four passages were run against all Bay Area
+  adsb.lol traffic (about 630 tracks each):
+
+  | passage | curves extracted | verdict | nearest candidate to truth | true aircraft among candidates |
+  |---|---|---|---|---|
+  | N748SP_R36 | 1 | `no_confident_match` (p = 0.70) | 17 km | no |
+  | N60RS_R11 | 6 | `ambiguous` (p = 0.10) | 5.7 km | yes |
+  | N814SR_R07 | 2 | `no_confident_match` | 18 km | no |
+  | N456CS_R38 | 1 | `no_confident_match` (p = 0.40) | 6.2 km | yes |
+
+  Nothing was located, and nothing was wrongly claimed. Two findings: (1) the ridge extractor is the
+  bottleneck: on dashed real lines it returned 1-2 ridges for three passages (N748SP: one short wrong ridge
+  from a clean harmonic comb), and the one run that got 6 curves got within 5.7 km; (2) **real sound fits
+  the forward model far worse than synthetic audio.** Feeding the dataset's own frequency tracks into the
+  forward model at the triangulated spot gave 3.7 Hz rms for two passages and 10-16 Hz for the other two
+  (not explained); the dataset authors' own fits are about 2-4 Hz. The `good_match_rms_hz = 2.0` and
+  `max_rms_hz = 3.0` thresholds were tuned on synthetic audio (about 0.3 Hz) and are probably too tight
+  for real sound, so a true match could be labelled poor. They have not been changed, because loosening
+  them raises the chance-match rate and needs to be checked against the decoy test first.
+* **Other public sets:** AeroSonicDB exists (CC BY-NC 4.0); it has not been run.
 * **Comparison with DOPPLERGEIST** (a separate public project, PolyForm Noncommercial 1.0.0; installed
   only for personal testing, nothing copied): on `recording2.m4a` its detector (which decodes to 4 kHz)
   reported `no_supported_events`. This says nothing about it on recordings it is designed for.
@@ -255,4 +277,5 @@ exact spot and UTC start time, ideally several, then tuning the ridge filter and
 
 ## Data and licences
 ADS-B history is from adsb.lol (ODbL); keep that attribution on anything derived from it. Ground heights are
-Copernicus GLO-30 with EGM2008. The Eclipse Soundscapes recordings used for testing are CC BY 4.0.
+Copernicus GLO-30 with EGM2008. The Eclipse Soundscapes recordings and the Livermore smartphone passages
+used for testing are CC BY 4.0.
