@@ -19,6 +19,7 @@ class RidgeConfig:
     max_slope_hz_s: float = 150.0  # continuity gate: largest |df/dt| a ridge may have
     gate_floor_hz: float = 2.0  # minimum association gate (peak-position jitter)
     max_gap_s: float = 0.5  # a ridge may skip frames for this long before it is closed
+    gap_drift_hz_s: float = 3.0  # beyond 0.5 s of gap the gate widens only this fast (a long gap must not let a ridge jump to another line)
     confirm_hits: int = 4  # detections needed before a new ridge is kept
     min_duration_s: float = 4.0
     min_hit_fraction: float = 0.6  # detections / frames spanned
@@ -96,7 +97,7 @@ def track_ridges(
             slope = np.array([a.slope for a in active])
             dt = t - last_t
             pred = last_f + slope * dt
-            gate = cfg.gate_floor_hz + 0.3 * cfg.max_slope_hz_s * dt
+            gate = cfg.gate_floor_hz + 0.3 * cfg.max_slope_hz_s * np.minimum(dt, 0.5) + cfg.gap_drift_hz_s * np.maximum(dt - 0.5, 0.0)
             dist = np.abs(pred[:, None] - F[None, :])
             cost = np.where(dist <= gate[:, None], dist, 1e6)
             rows, cols = linear_sum_assignment(cost)
