@@ -48,6 +48,15 @@ def test_single_curve_is_honestly_ambiguous_between_the_two_sides_of_the_track(w
     assert 0.25 < near_true[0].mass < 0.75
 
 
+def test_posterior_mass_is_not_inflated_when_only_some_modes_are_reported(world):
+    truth, _distractors, curves = world
+    # two near-equal modes (the two sides of the track), but only one may be reported: its mass must
+    # stay its share of the whole posterior, not be renormalised to 100 % over the reported modes
+    res = make_locator([truth[0]], n_candidates=1).search([curves[0]], T0 + DELTA_TRUE, 3.0)
+    assert len(res.candidates) == 1
+    assert 0.25 < res.candidates[0].mass < 0.75, res.candidates[0].mass
+
+
 def test_no_confident_match_when_the_true_flights_are_not_in_the_data(world):
     _, distractors, curves = world
     res = make_locator(distractors).locate(curves, T0, W, decoys=5)

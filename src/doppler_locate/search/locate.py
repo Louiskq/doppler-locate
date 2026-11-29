@@ -588,7 +588,6 @@ class Locator:
                 modes.append((float(best_rms2[idx].min()), int(idx[np.argmin(best_rms2[idx])]), idx))
         modes.sort(key=lambda r: r[0])
         modes = modes[: cfg.n_candidates]
-        total_mass = float(sum(wgt[m[2]].sum() for m in modes))
         cands: list[Candidate] = []
         do_refine = cfg.refine if refine is None else refine
         for _, i, idx in modes:
@@ -596,7 +595,7 @@ class Locator:
             cand = self._candidate(curves, assign, float(node_lat[i]), float(node_lon[i]), float(best_delta[i]), best_chi[i], best_f0[i], best_nv[i])
             if do_refine:
                 cand = self._refine(cand, curves, assign, T0, sp_f)
-            cand.mass = float(wgt[idx].sum() / total_mass) if total_mass > 0 else 0.0
+            cand.mass = float(wgt[idx].sum())  # share of the WHOLE posterior (wgt sums to 1), not of the reported modes only
             cx, cy = _local_xy(cand.lat, cand.lon, lat0, lon0)
             dist = np.hypot(px[idx] - cx, py[idx] - cy)
             o = np.argsort(dist)

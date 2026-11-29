@@ -188,10 +188,15 @@ When no location can be claimed (`no_confident_match`) the map and JSON say so a
 The CLI prints the verdict wording, the ranked candidates and the first caveats.
 
 ## Stage 7: validation on real recordings
-All of this was run; none of it located a real recording correctly.
-* **Own recording (`recording2.m4a`, a phone recording in west Dublin, 2026-11-18 ~11:19 UTC).** Searching a Dublin box with the clock known to +/-60 s: the first
-  runs returned `ambiguous` with the best candidate ~19-21 km from the real spot, and it needed a recording
-  start 70-92 s outside the stated window. With the clock window enforced and the chance test on by default
+All of this was run; none of it located a real recording correctly. (The posterior masses quoted here come
+from runs made before a fix: mass used to be shared out over the reported modes only, at most 8, so where
+a run had more modes these percentages are somewhat too high.)
+* **Own recording (`recording2.m4a`, a phone recording in west Dublin, 2026-11-18 ~11:19 UTC).** Searching a Dublin box with the clock known to +/-60 s: **the first
+  run (no chance test, clock window not yet enforced) returned a wrong `likely`**: top candidate 20.7 km
+  from the real spot holding 69 % of the posterior, with a recording start 70 s from the stated time,
+  outside the +/-60 s window. The second run, with decoys, returned `ambiguous` (top candidate 19.4 km
+  away, start 92 s off). Those two failures are why the clock window is now enforced and the chance test
+  is on by default. With the clock window enforced and the chance test on by default
   the result is `no_confident_match` (p = 0.20; 1 of 9 decoys fit as well). The top candidate is 11.3 km
   away (63 % of the posterior); a 4.6 km candidate holds 18 %. **The 95 % radius of the top candidate was
   6.9 km and the real miss was 11 km: the radii are not calibrated.** The recording is probably
@@ -207,22 +212,28 @@ All of this was run; none of it located a real recording correctly.
   152.7 m above mean sea level, with about 2 m residual. Four passages were run against all Bay Area
   adsb.lol traffic (about 630 tracks each):
 
-  | passage | curves extracted | verdict | nearest candidate to truth | true aircraft among candidates |
-  |---|---|---|---|---|
-  | N748SP_R36 | 1 | `no_confident_match` (p = 0.70) | 17 km | no |
-  | N60RS_R11 | 6 | `ambiguous` (p = 0.10) | 5.7 km | yes |
-  | N814SR_R07 | 2 | `no_confident_match` | 18 km | no |
-  | N456CS_R38 | 1 | `no_confident_match` (p = 0.40) | 6.2 km | yes |
+  | passage | curves extracted | verdict | top candidate from truth | nearest of top 5 from truth | true aircraft among candidates |
+  |---|---|---|---|---|---|
+  | N748SP_R36 | 1 | `no_confident_match` (p = 0.70) | 54 km | 17 km | no |
+  | N60RS_R11 | 6 | `ambiguous` (p = 0.10) | 22 km | 5.7 km (#3) | yes, in #3 |
+  | N814SR_R07 | 2 | `no_confident_match` | 39 km | 18 km | no |
+  | N456CS_R38 | 1 | `no_confident_match` (p = 0.40) | 32 km | 6.2 km (#5) | yes, in #5 |
 
-  Nothing was located, and nothing was wrongly claimed. Two findings: (1) the ridge extractor is the
-  bottleneck: on dashed real lines it returned 1-2 ridges for three passages (N748SP: one short wrong ridge
-  from a clean harmonic comb), and the one run that got 6 curves got within 5.7 km; (2) **real sound fits
-  the forward model far worse than synthetic audio.** Feeding the dataset's own frequency tracks into the
-  forward model at the triangulated spot gave 3.7 Hz rms for two passages and 10-16 Hz for the other two
-  (not explained); the dataset authors' own fits are about 2-4 Hz. The `good_match_rms_hz = 2.0` and
-  `max_rms_hz = 3.0` thresholds were tuned on synthetic audio (about 0.3 Hz) and are probably too tight
-  for real sound, so a true match could be labelled poor. They have not been changed, because loosening
-  them raises the chance-match rate and needs to be checked against the decoy test first.
+  Nothing was located, and nothing was wrongly claimed. The `--time` given was the dataset's
+  `received_start_utc`, which is the first point of its frequency track; the audio appears to start some
+  seconds earlier, still inside the +/-12 s window used. Findings:
+  1. **The ridge extractor is the bottleneck.** On dashed real lines it returned 1-2 ridges for three
+     passages (N748SP: one short wrong ridge from a clean harmonic comb). The one run with 6 curves still
+     ranked wrong places first: its top candidate was 22 km off, and the true aircraft only appeared in
+     candidate #3 (5.7 km away, though that candidate held the most posterior mass, 34 %).
+  2. **The fit thresholds were not what stopped these runs.** Where the true aircraft was found, its
+     ridges fit well (N60RS 1.47 Hz, N456CS 0.73 Hz, both under `good_match_rms_hz = 2.0`). The runs failed
+     because wrong places fit as well (or decoys did), not because a true match was labelled poor.
+  3. **Real model error depends on the passage.** Feeding the dataset's own frequency tracks into the
+     forward model at the triangulated spot gave 3.2-3.7 Hz rms for N60RS and N456CS, but those tracks
+     have 2.3-2.8 Hz of point-to-point scatter of their own, so the model error there is only about 2 Hz.
+     N748SP fits at 10 Hz against 1.2 Hz of scatter (mostly ADS-B track glitches, see "Known limitations"),
+     and N814SR at 13 Hz against about 9 Hz of scatter (the remainder not explained).
 * **Other public sets:** AeroSonicDB exists (CC BY-NC 4.0); it has not been run.
 * **Comparison with DOPPLERGEIST** (a separate public project, PolyForm Noncommercial 1.0.0; installed
   only for personal testing, nothing copied): on `recording2.m4a` its detector (which decodes to 4 kHz)
