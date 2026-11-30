@@ -251,10 +251,16 @@ a run had more modes these percentages are somewhat too high.)
      ridge time on the true aircraft, but every passage now ends at p = 1.00: in all four, all nine
      shifted-clock decoys fit to within 10 % of the real clock (N60RS 2.07-2.11 Hz against 2.13 Hz,
      N456CS 1.20-1.37 Hz against 1.26 Hz). The true aircraft dropped from #3 to #5 on N60RS and out of the
-     candidates on N456CS. With a free source frequency per curve, a free clock offset and about 630
-     tracks, some flight somewhere fits a few short Doppler curves about as well as the right one. The
-     bottleneck is now the search's power to tell places apart, not the extractor. Runtime also grew up
-     to 13x, because more curves and one-flight-per-family make the fine search slower.
+     candidates on N456CS. This is mostly geometry, not a search defect.
+     Each passage records **one aircraft**, and one aircraft only pins the listener to two lines along
+     its track (left or right, at the closest-approach distance). With a free clock offset and about 630
+     tracks, other flights at other places produce the same few seconds of Doppler shape. Scoring the true
+     flight at the true spot, curve by curve, shows the extracted curves really are the aircraft: N814SR's
+     3 curves fit at 0.5-1.6 Hz with consistent clocks (-3 to -4 s), and N60RS's main family at 0.7-1.7 Hz
+     (its 3 other "sources" do not fit the true flight at a consistent clock, so they are probably other
+     sounds). Those fits are no better than the top wrong candidates or the decoys. The extra "sources"
+     let a candidate look like several aircraft, but the chance test rejects that. Runtime also grew up to
+     13x, because more curves and one-flight-per-family make the fine search slower.
   2. **The fit thresholds were not what stopped these runs.** In the first round, where the true aircraft
      was found, its ridges fit well (N60RS 1.47 Hz, N456CS 0.73 Hz, both under `good_match_rms_hz = 2.0`).
      The runs failed because wrong places fit as well (or decoys did), not because a true match was
