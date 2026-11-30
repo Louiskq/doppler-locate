@@ -75,6 +75,15 @@ class CurveFit:
     rms_hz: float
     speed_of_sound_mps: float
     flags: list[str] = field(default_factory=list)
+    # which points of the group's stacked() data the fit kept (None: unknown, treat all as kept); points
+    # it rejected (a ridge that ran onto another aircraft's line where they cross) are not a measurement
+    inliers: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+    def kept(self, n: int) -> np.ndarray:
+        """Boolean mask over the group's `n` stacked points: those the fit kept."""
+        if self.inliers is None or len(self.inliers) != n:
+            return np.ones(n, bool)
+        return np.asarray(self.inliers, bool)
 
     @property
     def ok(self) -> bool:

@@ -24,6 +24,50 @@ class RidgeConfig:
     min_duration_s: float = 4.0
     min_hit_fraction: float = 0.6  # detections / frames spanned
     min_shift_fraction: float = 0.015  # reject near-static tones (mains hum, machinery)
+    line_s: float = 1.0  # integrate the image along short sloped lines this long before peak picking (0: off)
+    line_max_slope_hz_s: float = 60.0  # steepest line integrated; steeper parts keep their per-frame score
+
+
+def enhance_lines(z: np.ndarray, df_hz: float, hop_s: float, cfg: RidgeConfig, chunk: int = 2048) -> np.ndarray:
+    """Per-frame score boosted by integrating along short straight lines, as a robust z-score image.
+
+    A faint tone on real recordings is often only a little above the noise in each frame (a robust z of
+    about 2), so it yields peaks in a minority of frames and the tracker sees a dashed line that breaks
+    into short fragments. Averaging the image along a line of `line_s` seconds, for a bank of slopes up
+    to `line_max_slope_hz_s`, and keeping the best slope adds up the tone's energy while the noise
+    averages out (Hann windows at 10x overlap give about 4 independent frames per second).
+
+    The result is the larger of that and the original per-frame score, so a part of a curve steeper than
+    the slope bank (near a close flyover's closest approach) is not lost. Both are robust z-scores,
+    renormalised per frequency row so the same detection threshold applies.
+    """
+    n = int(round(cfg.line_s / hop_s / 2))
+    if cfg.line_s <= 0 or n < 1 or z.shape[1] < 2 * n + 1:
+        return z
+    # slope step: lines of neighbouring slopes differ by 2 bins at their ends (one true resolution cell
+    # is about 4 zero-padded bins at the default settings)
+    step = 2.0 * df_hz / (n * hop_s)
+    slopes = np.arange(-cfg.line_max_slope_hz_s, cfg.line_max_slope_hz_s + 1e-9, step)
+    shifts = np.rint(slopes[:, None] * (np.arange(-n, n + 1) * hop_s / df_hz)[None, :]).astype(int)
+    pad_f = int(np.abs(shifts).max())
+    nf, nt = z.shape
+    out = np.empty((nf, nt), np.float32)
+    for c0 in range(0, nt, chunk):
+        c1 = min(nt, c0 + chunk)
+        lo, hi = max(0, c0 - n), min(nt, c1 + n)
+        seg = np.pad(z[:, lo:hi].astype(np.float32), ((pad_f, pad_f), (n - (c0 - lo), n - (hi - c1))), mode="edge")
+        width = c1 - c0
+        best = np.full((nf, width), -np.inf, np.float32)
+        acc = np.empty((nf, width), np.float32)
+        for row in shifts:
+            acc[:] = 0.0
+            for k, sh in enumerate(row):  # frame offset k - n, row shift sh: sample z[i + sh, j + k - n]
+                acc += seg[pad_f + sh : pad_f + sh + nf, k : k + width]
+            np.maximum(best, acc, out=best)
+        out[:, c0:c1] = best / (2 * n + 1)
+    med = np.median(out, axis=1, keepdims=True)
+    sigma = np.maximum(1.4826 * np.median(np.abs(out - med), axis=1, keepdims=True), 1e-3)
+    return np.maximum((out - med) / sigma, z)
 
 
 def refine_peaks(spec: Spectrogram, ii: np.ndarray, jj: np.ndarray) -> np.ndarray:
@@ -110,11 +154,11 @@ def track_ridges(
         for idx, a in enumerate(active):
             if idx in hit_rows:
                 c_ = hit_rows[idx]
-                inst = (F[c_] - a.f[-1]) / (t - a.t[-1])
-                a.slope = float(np.clip(0.7 * a.slope + 0.3 * inst, -cfg.max_slope_hz_s, cfg.max_slope_hz_s))
                 a.t.append(float(t))
                 a.f.append(float(F[c_]))
                 a.z.append(float(Z[c_]))
+                inst = (a.f[-1] - a.f[-2]) / (a.t[-1] - a.t[-2])
+                a.slope = float(np.clip(0.7 * a.slope + 0.3 * inst, -cfg.max_slope_hz_s, cfg.max_slope_hz_s))
                 matched_cand.add(c_)
                 if len(a.t) >= cfg.confirm_hits:
                     a.confirmed = True

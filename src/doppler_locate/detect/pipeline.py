@@ -10,7 +10,7 @@ from ..audio.spectrogram import Spectrogram
 from .fit import FitConfig, fit_group
 from .harmonics import HarmonicConfig, group_harmonics
 from .merge import absorb_fragments
-from .ridges import RidgeConfig, find_candidates, track_ridges
+from .ridges import RidgeConfig, enhance_lines, find_candidates, track_ridges
 from .types import CurveFit, HarmonicGroup, Track
 
 
@@ -51,7 +51,9 @@ def extract_curves(
     tracks: list[Track] = []
     notes: list[str] = []
     if auto:
-        tracks = track_ridges(spec, find_candidates(spec, z, ridge_cfg), ridge_cfg)
+        hop = float(spec.times[1] - spec.times[0]) if len(spec.times) > 1 else spec.config.hop_s
+        zl = enhance_lines(z, float(spec.freqs[1] - spec.freqs[0]), hop, ridge_cfg)
+        tracks = track_ridges(spec, find_candidates(spec, zl, ridge_cfg), ridge_cfg)
         if not tracks:
             notes.append("no sloped tonal ridges detected automatically")
     for m in manual_tracks or []:

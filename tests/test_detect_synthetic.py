@@ -84,11 +84,11 @@ def test_harmonics_with_constant_ratio_are_grouped_and_numbered():
 
 
 def test_manual_box_and_path_extract_a_faint_curve():
-    # curve too faint for the automatic detector, found with a manual path
+    # curve too faint for per-frame detection (line integration off), found with a manual path
     _, y = synth_flyover(amp=0.006, harmonics=(1,), amps=(1.0,), hum=False, seed=3)
     spec = compute_spectrogram(y, SR, SpectrogramConfig())
     z = spec.normalised()
-    auto = extract_curves(spec, z, c=343.0)
+    auto = extract_curves(spec, z, ridge_cfg=RidgeConfig(line_s=0.0), c=343.0)
     assert not [f for f in auto.fits if f.ok]
     path = [(5, 235), (35, 228), (45, 200), (55, 150), (85, 146)]
     tr = extract_path(spec, z, path, tol_hz=12.0, track_id=0)
@@ -100,6 +100,27 @@ def test_manual_box_and_path_extract_a_faint_curve():
     truth = received_frequency(box_tr.times, 45.0, 80.0, 400.0, 180.0, 343.0)
     assert box_tr.source == "manual" and len(box_tr.times) > 300
     assert np.median(np.abs(box_tr.freqs - truth)) < 1.0
+
+
+def test_line_integration_recovers_a_curve_too_faint_for_per_frame_detection():
+    # same faint flyover as above: per-frame peaks are too sparse to form ridges, but integrating the
+    # image along short sloped lines lifts the tone above the threshold, and the fit is accurate
+    _, y = synth_flyover(amp=0.006, harmonics=(1,), amps=(1.0,), hum=False, seed=3)
+    spec = compute_spectrogram(y, SR, SpectrogramConfig())
+    res = extract_curves(spec, spec.normalised(), c=343.0)
+    good = [f for f in res.fits if f.ok]
+    assert len(good) == 1, [f.flags for f in res.fits]
+    v = good[0].values
+    assert abs(v["speed_mps"] - 80.0) < 4.0 and abs(v["cpa_distance_m"] - 400.0) < 40.0
+    assert abs(v["t_emit_cpa_s"] - 45.0) < 0.5 and abs(v["fundamental_hz"] - 180.0) < 1.0
+    assert good[0].rms_hz < 1.0
+
+
+def test_line_integration_does_not_invent_ridges_in_noise():
+    rng = np.random.default_rng(7)
+    y = (0.05 * rng.standard_normal(90 * SR)).astype(np.float32)
+    spec = compute_spectrogram(y, SR, SpectrogramConfig())
+    assert extract_curves(spec, spec.normalised(), c=343.0, fit_groups=False).tracks == []
 
 
 def test_ridge_config_threshold_is_respected():

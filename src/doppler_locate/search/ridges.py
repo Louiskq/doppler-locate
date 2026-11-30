@@ -53,9 +53,11 @@ def curves_from_ridges(
         # a ridge with an unreliable fit (often a recede tail whose closest approach lies before it) gives
         # a timing hint that can be minutes off; a merely weak fit is good to a few tens of seconds
         time_sigma = 0.0 if (reliable and constrained0) else (20.0 if reliable else weak_time_sigma_s)
-        order = np.argsort(tr.times, kind="stable")
-        stride = max(1, math.ceil(len(tr.times) / max_points))
-        t, f = tr.times[order][::stride], tr.freqs[order][::stride]
+        keep = fit.kept(len(tr.times))  # drop points the ridge's own fit rejected (e.g. after a crossing)
+        tt, ff = tr.times[keep], tr.freqs[keep]
+        order = np.argsort(tt, kind="stable")
+        stride = max(1, math.ceil(len(tt) / max_points))
+        t, f = tt[order][::stride], ff[order][::stride]
         curve = ObservedCurve(t, f, np.ones_like(t), v["t_emit_cpa_s"], v["speed_mps"], v["cpa_distance_m"],
                               tuple(sorted(flags)), label=f"ridge{tr.id}", time_sigma_s=time_sigma)  # fmt: skip
         constrained = not ({"poorly_constrained_speed", "poorly_constrained_distance"} & flags)

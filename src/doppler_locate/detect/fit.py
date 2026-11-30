@@ -137,7 +137,7 @@ def fit_group(group: HarmonicGroup, cfg: FitConfig | None = None, start: np.ndar
     return CurveFit(
         ids, group.harmonics, len(t), n,
         dict(zip(PARAMS, map(float, x))), dict(zip(PARAMS, map(float, sig))),
-        cov.tolist(), t_heard, float(np.sqrt(max(var_heard, 0.0))), rms, c, flags,
+        cov.tolist(), t_heard, float(np.sqrt(max(var_heard, 0.0))), rms, c, flags, inl,
     )  # fmt: skip
 
 

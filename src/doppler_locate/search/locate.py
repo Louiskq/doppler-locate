@@ -51,6 +51,8 @@ class ObservedCurve:
     @classmethod
     def from_fit(cls, group: HarmonicGroup, fit: CurveFit, max_points: int = 300, label: str = "") -> ObservedCurve:
         t, f, k = group.stacked()
+        keep = fit.kept(len(t))  # points the fit rejected as outliers are not passed on
+        t, f, k = t[keep], f[keep], k[keep]
         order = np.argsort(t, kind="stable")
         t, f, k = t[order], f[order], k[order]
         stride = max(1, math.ceil(len(t) / max_points))
@@ -202,7 +204,8 @@ class Candidate:
     score_hz: float = float("inf")  # robust score: rms over ALL curves, unexplained ones at the outlier cost (ranking key)
     n_flights: int = 0  # distinct flights whose curve fits WELL (rms <= good_match_rms_hz); poor matches do not count
     n_good: int = 0  # curves that fit well
-    harmonic_pair: bool = False  # two explained curves of one flight have an integer frequency ratio
+    harmonic_pair: bool = False  # two explained curves of one flight, from different harmonic families, have an integer frequency ratio
+    n_sources: int = 0  # harmonic families (independent sound sources) among the curves that fit well
     mass: float = 0.0  # share of the posterior held by this candidate's mode
     r68_m: float = float("nan")
     r95_m: float = float("nan")
@@ -213,7 +216,7 @@ class Candidate:
             "lat": self.lat, "lon": self.lon, "ground_height_m": self.ground_height_m,
             "rms_hz": self.rms_hz, "clock_offset_s": self.delta_s, "flights": self.flights,
             "curves_explained": self.n_explained, "curves_total": self.n_curves,
-            "score_hz": self.score_hz, "flights_matched_well": self.n_flights, "curves_matched_well": self.n_good, "harmonic_pair": self.harmonic_pair,
+            "score_hz": self.score_hz, "flights_matched_well": self.n_flights, "curves_matched_well": self.n_good, "sources_matched_well": self.n_sources, "harmonic_pair": self.harmonic_pair,
             "posterior_mass": self.mass, "radius_68_m": self.r68_m, "radius_95_m": self.r95_m,
             "refined": self.refined,
         }  # fmt: skip
@@ -259,39 +262,104 @@ def decoy_shifts(tracks: list[AircraftTrack], T0: float, W: float, n: int) -> li
     return shifts
 
 
-def apply_chance_test(res: LocateResult, real: float, shifts: list[float], best: list[float]) -> None:
+CHANCE_MARGIN = 0.10  # a decoy within this fraction of the real score counts as matching as well
+
+
+def apply_chance_test(res: LocateResult, real: float, shifts: list[float], best: list[float], margin: float = CHANCE_MARGIN) -> None:
     """Compare the real search's best score with those of shifted-clock decoy searches (same data,
-    wrong time) and update the verdict in place. Lower scores are better."""
+    wrong time) and update the verdict in place. Lower scores are better.
+
+    A decoy counts as matching as well when its score is within `margin` of the real one, not only when
+    it is lower: scores a few per cent apart are a tie (the score itself moves that much with the grid,
+    the ridge points kept, and the ADS-B sampling). Counting only strict wins let a real score 4 % better
+    than all 9 decoys pass at p = 0.10 on the Livermore passage N748SP, with the wrong flights."""
     res.stats["decoy_shifts_s"] = shifts
     res.stats["decoy_best_rms_hz"] = [float(b) for b in best]
+    res.stats["chance_margin"] = margin
     if not best:
         res.reasons.append("chance-level test skipped: the loaded ADS-B window is too short for decoys")
         return
-    n_as_good = sum(b <= real for b in best)
+    n_as_good = sum(b <= real * (1.0 + margin) for b in best)
     res.decoy_p = (1 + n_as_good) / (len(best) + 1)
     powered = len(best) >= 9  # p < 0.1 is unreachable with fewer decoys
     if res.verdict in ("likely", "ambiguous") and res.decoy_p > 0.1 and (powered or n_as_good > 0):
         res.verdict = "no_confident_match"
-        res.reasons.append(f"not distinguishable from chance ({n_as_good} of {len(best)} decoys matched as well; p = {res.decoy_p:.2f})")
+        res.reasons.append(f"not distinguishable from chance ({n_as_good} of {len(best)} decoys matched as well, to within {margin:.0%}; p = {res.decoy_p:.2f})")
     elif res.verdict == "likely" and powered:
         res.verdict = "confident"
         res.reasons.append(f"passed the chance test (p = {res.decoy_p:.2f}, {len(best)} decoys)")
     elif not powered:
-        res.reasons.append(f"chance-level test is weak: only {len(best)} fair decoys (need 9+ for p < 0.1); none matched as well as the real result")
+        res.reasons.append(f"chance-level test is weak: only {len(best)} fair decoys (need 9+ for p < 0.1); none matched to within {margin:.0%} of the real result")
 
 
-def _harmonic_pair(assign, f0s, tol: float = 0.03) -> bool:
+def _small_ratios(max_n: int = 8) -> list[float]:
+    return sorted({p / q for p in range(1, max_n + 1) for q in range(1, max_n + 1) if math.gcd(p, q) == 1})
+
+
+def harmonic_families(curves: list[ObservedCurve], min_overlap_s: float = 2.0, ratio_tol: float = 0.007, rms_tol: float = 0.012, min_swing: float = 0.01) -> list[int]:
+    """Family id per curve: curves that are harmonics of ONE sound source share an id.
+
+    Two curves are linked when they overlap in time and one stays a fixed small-integer ratio p/q of the
+    other (p, q <= 8; within `ratio_tol`, residual rms within `rms_tol` of the frequency) while it bends
+    by at least `min_swing` of its frequency over the overlap (so the shared shape is evidence, not two
+    flat tones). Links are transitive, so harmonics further apart (e.g. 3 and 14) join through others.
+    Linked curves are one aircraft: the search must explain them with one flight, and they count as one
+    source. (On the Livermore passages true harmonic pairs deviate <= 0.6 % from p/q with <= 1.2 % rms.)
+    Linking two different sources by mistake only makes a match harder, never easier.
+    """
+    n = len(curves)
+    parent = list(range(n))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    ratios = np.array(_small_ratios())
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = curves[i], curves[j]
+            if len(a.t) < 2 or len(b.t) < 2:
+                continue
+            lo, hi = max(a.t.min(), b.t.min()), min(a.t.max(), b.t.max())
+            if hi - lo < min_overlap_s:
+                continue
+            m = (a.t >= lo) & (a.t <= hi)
+            if m.sum() < 10:
+                continue
+            fa = a.f[m] / a.k[m]
+            ob = np.argsort(b.t, kind="stable")  # stacked harmonics need not be in time order
+            fb = np.interp(a.t[m], b.t[ob], (b.f / b.k)[ob])
+            fmid = float(np.median(fa))
+            if np.percentile(fa, 95) - np.percentile(fa, 5) < min_swing * fmid:
+                continue
+            r0 = float(np.median(fa / fb))
+            r = ratios[np.argmin(np.abs(ratios - r0))]
+            if abs(r - r0) > ratio_tol * r:
+                continue
+            if math.sqrt(float(np.mean((fa - r * fb) ** 2))) <= rms_tol * fmid:
+                parent[root(i)] = root(j)
+    ids: dict[int, int] = {}
+    return [ids.setdefault(root(i), len(ids)) for i in range(n)]
+
+
+def _harmonic_pair(assign, f0s, families=None, tol: float = 0.03) -> bool:
     """True if two explained curves of one flight have source-frequency products h = k*f0 in an
-    integer ratio (2..8): two ridges that agree on a flight *and* are harmonics are not a coincidence."""
-    by_flight: dict[int, list[float]] = {}
-    for f, h in zip(assign, f0s):
+    integer ratio (2..8): two ridges that agree on a flight *and* are harmonics are not a coincidence.
+
+    Curves of one harmonic family are excluded: the search makes them share a flight, and their
+    frequencies are in that ratio by construction, so their agreement is not independent evidence."""
+    fams = list(range(len(assign))) if families is None else list(families)
+    by_flight: dict[int, list[tuple[float, int]]] = {}
+    for f, h, g in zip(assign, f0s, fams):
         if f >= 0 and np.isfinite(h):
-            by_flight.setdefault(int(f), []).append(float(h))
+            by_flight.setdefault(int(f), []).append((float(h), g))
     for hs in by_flight.values():
-        for i in range(len(hs)):
-            for j in range(len(hs)):
-                if i != j and hs[i] > 0:
-                    r = hs[j] / hs[i]
+        for hi, gi in hs:
+            for hj, gj in hs:
+                if gi != gj and hi > 0:
+                    r = hj / hi
                     if 1.9 <= r <= 8.1 and abs(r - round(r)) <= tol * round(r):
                         return True
     return False
@@ -369,18 +437,27 @@ class Locator:
                          cfg.max_missing_frac, chi2[a:b], f0[a:b], nv[a:b])  # fmt: skip
         return chi2, f0, nv
 
-    def search(self, curves: list[ObservedCurve], T0: float, time_window_s: float, refine: bool | None = None) -> LocateResult:
+    def search(self, curves: list[ObservedCurve], T0: float, time_window_s: float, refine: bool | None = None,
+               families: list[int] | None = None) -> LocateResult:
+        """Locate the listener. `families` (one id per curve; default: `harmonic_families`) marks curves of one
+        sound source, which must be explained by one flight."""
         cfg = self.cfg
         if not curves:
             raise ValueError("need at least one observed curve")
         t_begin = time.perf_counter()
         stats: dict = {}
-        curves = sorted(curves, key=lambda c: (len(c.flags), -len(c.t)))[: cfg.max_curves]  # best-constrained first
+        if families is not None and len(families) != len(curves):
+            raise ValueError("families must give one id per curve")
+        order = sorted(range(len(curves)), key=lambda i: (len(curves[i].flags), -len(curves[i].t)))[: cfg.max_curves]  # best-constrained first
+        curves = [curves[i] for i in order]
+        fam = harmonic_families(curves) if families is None else [families[i] for i in order]
+        stats["sources"] = len(set(fam))  # independent sound sources among the curves
         need = cfg.min_consistent if cfg.min_consistent > 0 else (2 if len(curves) >= 2 else 1)
         need = max(1, min(need, len(curves)))
         n_curves, W = len(curves), float(time_window_s)
         clock_lim = W + cfg.clock_slack_s  # the recording clock is only trusted to the stated window
         self._clock_lim = clock_lim
+        self._fam = fam
         s, w, n, e = self.bbox
         area = (n - s) * KM_PER_DEG_LAT * 1000.0 * (e - w) * 111320.0 * math.cos(math.radians(0.5 * (s + n)))
 
@@ -452,6 +529,13 @@ class Locator:
         fx, fy = _local_xy(node_lat, node_lon, float(np.mean(self.bbox[::2])), float(np.mean(self.bbox[1::2])))
         cx, cy = _local_xy(cla, clo, float(np.mean(self.bbox[::2])), float(np.mean(self.bbox[1::2])))
         n_seeds = 0
+        others: list[dict[int, list[int]]] = []  # per reference curve: family id -> the other curves in it
+        for k0 in range(n_curves):
+            groups: dict[int, list[int]] = {}
+            for k in range(n_curves):
+                if k != k0:
+                    groups.setdefault(fam[k], []).append(k)
+            others.append(groups)
         for k0 in range(min(cfg.n_reference, n_curves)):
             # a reference curve with unreliable timing is first located on the *coarse* grid over a wide
             # clock-offset range (ranking is sharp even at 1 km spacing); the best coarse nodes seed the
@@ -524,23 +608,42 @@ class Locator:
                     tot += np.where(expl0, chi0, np.inf)
                     arg_f[k0] = np.where(expl0, f0, -1)
                     val_f0[k0], val_nv[k0], val_chi[k0] = f00, nv0, np.where(expl0, chi0, cap[k0])
-                    for k, cv in enumerate(curves):
-                        if k == k0:
-                            continue
-                        best_k = np.full((n0, n_j), cap[k])
-                        for a1, f1 in enumerate(active):
-                            dk = delta[k, a1][nodes_c]
-                            sel = np.nonzero(np.isfinite(dk) & (np.abs(dk - dref_c) <= tol_f + sig[k0] + sig[k]))[0]
-                            if len(sel) == 0:
+                    # every other curve picks its best flight; the curves of one harmonic family (one sound
+                    # source) must share a flight, and the reference curve's family must use its flight
+                    for fid, members in others[k0].items():
+                        pairs = [(a0, f0)] if fid == fam[k0] else list(enumerate(active))
+                        best_fam = np.full((n0, n_j), float(sum(cap[k] for k in members)))
+                        for a1, f1 in pairs:
+                            tot_f = np.zeros((n0, n_j))
+                            per_k = []
+                            for k in members:
+                                ck = np.full((n0, n_j), cap[k])
+                                dk = delta[k, a1][nodes_c]
+                                sel = np.nonzero(np.isfinite(dk) & (np.abs(dk - dref_c) <= tol_f + sig[k0] + sig[k]))[0]
+                                if len(sel):
+                                    chi2, f0v, nv = self._chi2(f1, curves[k], obs[nodes_c[sel]], dref_c[sel], T0, shifts, dt=dt_h, shift_range=half)
+                                    ck[sel] = np.minimum(chi2, cap[k])  # worse than the cap: left unexplained
+                                    per_k.append((k, sel, chi2, f0v, nv))
+                                tot_f += ck
+                            if not per_k:
                                 continue
-                            chi2, f0v, nv = self._chi2(f1, cv, obs[nodes_c[sel]], dref_c[sel], T0, shifts, dt=dt_h, shift_range=half)
-                            better = chi2 < best_k[sel]
-                            best_k[sel] = np.where(better, chi2, best_k[sel])
-                            arg_f[k][sel] = np.where(better, f1, arg_f[k][sel])
-                            val_f0[k][sel] = np.where(better, f0v, val_f0[k][sel])
-                            val_nv[k][sel] = np.where(better, nv, val_nv[k][sel])
-                            val_chi[k][sel] = np.where(better, chi2, val_chi[k][sel])
-                        tot += best_k
+                            better = tot_f < best_fam
+                            if not better.any():
+                                continue
+                            best_fam = np.where(better, tot_f, best_fam)
+                            for k in members:  # the family switches to flight f1 where it is better
+                                arg_f[k][better] = -1
+                                val_chi[k][better] = cap[k]
+                            for k, sel, chi2, f0v, nv in per_k:
+                                b = better[sel]
+                                expl = b & (chi2 < cap[k])
+                                rows_e = sel[:, None].repeat(n_j, axis=1)[expl]
+                                cols_e = np.nonzero(expl)[1]
+                                arg_f[k][rows_e, cols_e] = f1
+                                val_f0[k][rows_e, cols_e] = f0v[expl]
+                                val_nv[k][rows_e, cols_e] = nv[expl]
+                                val_chi[k][rows_e, cols_e] = chi2[expl]
+                        tot += best_fam
                     tot = np.where(np.abs(dref_c[:, None] + shifts[None, :]) <= clock_lim, tot, np.inf)
                     jbest = np.argmin(tot, axis=1)
                     rows = np.arange(n0)
@@ -659,7 +762,10 @@ class Locator:
         good = [f if (f >= 0 and fl.get("good")) else -1 for f, fl in zip(assign, flights)]
         cand.n_good = sum(1 for g in good if g >= 0)
         cand.n_flights = len({g for g in good if g >= 0})
-        cand.harmonic_pair = _harmonic_pair(good, f0s)
+        fam = getattr(self, "_fam", None)
+        fam = fam if fam is not None and len(fam) == len(assign) else list(range(len(assign)))
+        cand.harmonic_pair = _harmonic_pair(good, f0s, fam)
+        cand.n_sources = len({fam[k] for k, g in enumerate(good) if g >= 0})  # independent sources among the good curves
         return cand
 
     def _eval_point(self, lat, lon, curves, assign, T0, delta_c, half=2.0, step=0.1):
@@ -733,7 +839,11 @@ class Locator:
         poor = best.n_explained - best.n_good
         note = (f"{best.n_good} of {best.n_curves} curves matched well ({best.n_flights} flight{'s' if best.n_flights != 1 else ''})"
                 + (f", {poor} more only roughly (> {cfg.good_match_rms_hz} Hz) and not counted" if poor else ""))
-        if best.n_flights == 1 and best.n_curves > 1 and not best.harmonic_pair:
+        fam = getattr(self, "_fam", None)
+        n_src = len(set(fam)) if fam is not None and len(fam) == best.n_curves else best.n_curves
+        if n_src < best.n_curves:
+            note += f"; the {best.n_curves} curves are harmonics of {n_src} sound source{'s' if n_src != 1 else ''}"
+        if best.n_flights == 1 and n_src > 1 and not best.harmonic_pair:
             return "no_confident_match", [f"only {note}: a single curve can match some flight by chance, and the rest match no flight (aircraft without ADS-B, or false ridges)"]
         if best.n_flights == 1:
             return "ambiguous", [f"{note}: one aircraft cannot pin a position (left/right of its track and the clock offset stay ambiguous)"]

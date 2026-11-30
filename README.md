@@ -19,7 +19,14 @@ uv run pytest
 ## Stage 2: what `extract` does
 1. **Ridges.** Peaks are detected on a whitened spectrogram, located to ~0.03 Hz by a parabola
    on the raw dB values, and linked into continuous tracks. Near-static tones (mains hum,
-   machinery) are rejected because they do not shift in frequency.
+   machinery) are rejected because they do not shift in frequency. Before peak picking the image is
+   **integrated along short sloped lines** (1 s, slopes up to +/-60 Hz/s, best slope kept; `RidgeConfig.line_s`,
+   0 switches it off). On the Livermore phone recordings a real aircraft tone is only a robust z of about
+   2 per frame (detection threshold 3), so it gave peaks in 12-42 % of frames and broke into fragments;
+   with the line integration the ridge time lying on the aircraft went from 5 to 42 s (N748SP), 102 to
+   178 s (N60RS) and 10 to 38 s (N456CS), at about 5 % of real time. Steeper parts of a curve keep their
+   per-frame score. Where two lines cross nearly tangentially a ridge can run on along the other one;
+   the fit rejects those points, and **only the points a fit keeps are passed to the location search**.
 2. **Harmonic groups.** Tracks whose frequency *ratio stays constant in time* and is a ratio of
    small integers are grouped (all harmonics of a moving source share one Doppler factor).
    Harmonic numbers are relative to the lowest detected track.
@@ -120,8 +127,15 @@ uv run doppler-locate analyze recording.m4a --time "2026-11-18T11:19Z" --time-wi
    **A good fit alone is not evidence**: free location, clock offset and per-ridge frequency let
    distractor flights fit one or two curves by chance (seen in the tests and on real recordings; a
    `likely` verdict without the chance test was wrong three times), so `search()` never says `confident`
-   without decoys.
-5. **The clock window is enforced.** `--time` +/- `--time-window` is the stated uncertainty of the recording
+   without decoys. **A decoy within 10 % of the real score counts as matching as well** (a tie, not a
+   win): counting only strict wins let a real 0.83 Hz beat nine decoys at 0.86-0.89 Hz and pass at p = 0.10
+   with the wrong flights (Livermore N748SP, see Stage 7).
+5. **Harmonics of one source are one source.** Ridges that overlap in time and keep a small-integer
+   frequency ratio (p/q, p, q <= 8, within 0.7 %) while they bend are linked into a *family*; the search
+   must explain a family with one flight, and families, not ridges, count as independent sources. Without
+   this, four harmonics of one aircraft were each matched to a different flight and counted as four matched
+   flights. A wrong link can only make a match harder, never easier.
+6. **The clock window is enforced.** `--time` +/- `--time-window` is the stated uncertainty of the recording
    start; no candidate may need a clock offset outside it (plus 6 s). Before this, ridges with an unreliable
    closest-approach time were allowed offsets of window + 150 s, which produced candidates needing the
    recording to start 90 s outside the stated window.
@@ -129,7 +143,9 @@ uv run doppler-locate analyze recording.m4a --time "2026-11-18T11:19Z" --time-wi
 **Ridge-level matching (default, `--matching ridges`).** Every detected ridge is matched on its own, so no
 grouping step can scramble overlapping aircraft (the failure of harmonic-ratio grouping in a crowded
 scene). A ridge's unknown harmonic number and source frequency enter only as a product, solved in closed
-form. Hints from a per-ridge straight-line fit are used only if that fit is reliable; **a ridge that is a
+form. (The family link in step 5 only ties ridges whose ratio is measured to stay constant, so it cannot
+mix up overlapping aircraft the way ratio grouping did; at worst it makes a match harder.) Hints from a
+per-ridge straight-line fit are used only if that fit is reliable; **a ridge that is a
 recede tail has an unreliable closest-approach time** (it can be minutes off), so for those the clock offset
 is searched widely, but only on the coarse grid and ranked rather than thresholded (the true location
 ranks #1 of 425 coarse nodes even at 1 km spacing, while 64 % of all nodes score under 8 Hz), seeding the
@@ -210,25 +226,39 @@ a run had more modes these percentages are somewhat too high.)
   with an ADS-B KML and the authors' own frequency tracks).** The dataset states no recorder position, so
   I triangulated one from the passages' own closest-approach geometry: 37.6632 N, 121.7818 W, ground about
   152.7 m above mean sea level, with about 2 m residual. Four passages were run against all Bay Area
-  adsb.lol traffic (about 630 tracks each):
+  adsb.lol traffic (about 630 tracks each). Each passage was run twice: first with per-frame ridge
+  detection, then again with the line-integrated ridges, inlier-only curves, harmonic families and the
+  10 % chance margin (Stages 2 and 5):
 
-  | passage | curves extracted | verdict | top candidate from truth | nearest of top 5 from truth | true aircraft among candidates |
-  |---|---|---|---|---|---|
-  | N748SP_R36 | 1 | `no_confident_match` (p = 0.70) | 54 km | 17 km | no |
-  | N60RS_R11 | 6 | `ambiguous` (p = 0.10) | 22 km | 5.7 km (#3) | yes, in #3 |
-  | N814SR_R07 | 2 | `no_confident_match` | 39 km | 18 km | no |
-  | N456CS_R38 | 1 | `no_confident_match` (p = 0.40) | 32 km | 6.2 km (#5) | yes, in #5 |
+  | passage | curves (sound sources) | verdict | top candidate from truth | nearest of top 5 from truth | true aircraft among the 8 candidates | runtime |
+  |---|---|---|---|---|---|---|
+  | N748SP_R36, first | 1 | `no_confident_match` (p = 0.70) | 54 km | 17 km | no | 447 s |
+  | N748SP_R36, now | 6 (3) | `no_confident_match` (p = 1.00) | 16 km | 16 km (#1) | no | 5685 s |
+  | N60RS_R11, first | 6 | `ambiguous` (p = 0.10) | 22 km | 5.7 km (#3) | yes, in #3 | 4501 s |
+  | N60RS_R11, now | 8 (4) | `no_confident_match` (p = 1.00) | 42 km | 6.7 km (#5) | yes, in #5 | 5791 s |
+  | N814SR_R07, first | 2 | `no_confident_match` | 39 km | 18 km | no | 413 s |
+  | N814SR_R07, now | 3 (1) | `no_confident_match` (p = 1.00) | 21 km | 21 km (#1) | no | 568 s |
+  | N456CS_R38, first | 1 | `no_confident_match` (p = 0.40) | 32 km | 6.2 km (#5) | yes, in #5 | 615 s |
+  | N456CS_R38, now | 3 (2) | `no_confident_match` (p = 1.00) | 13 km | 13 km (#1) | no | 3424 s |
 
-  Nothing was located, and nothing was wrongly claimed. The `--time` given was the dataset's
-  `received_start_utc`, which is the first point of its frequency track; the audio appears to start some
-  seconds earlier, still inside the +/-12 s window used. Findings:
-  1. **The ridge extractor is the bottleneck.** On dashed real lines it returned 1-2 ridges for three
-     passages (N748SP: one short wrong ridge from a clean harmonic comb). The one run with 6 curves still
-     ranked wrong places first: its top candidate was 22 km off, and the true aircraft only appeared in
-     candidate #3 (5.7 km away, though that candidate held the most posterior mass, 34 %).
-  2. **The fit thresholds were not what stopped these runs.** Where the true aircraft was found, its
-     ridges fit well (N60RS 1.47 Hz, N456CS 0.73 Hz, both under `good_match_rms_hz = 2.0`). The runs failed
-     because wrong places fit as well (or decoys did), not because a true match was labelled poor.
+  Nothing was located in either round. An intermediate rerun of N748SP, with the line integration but
+  before the harmonic families and the chance margin, returned a wrong `confident` (5 flights for one
+  aircraft's harmonics, real 0.83 Hz against decoys at 0.86-0.89 Hz); that is what the margin and the
+  families were added for. The `--time` given was the dataset's `received_start_utc`, which is the first
+  point of its frequency track; the audio appears to start some seconds earlier, still inside the
+  +/-12 s window used. Findings:
+  1. **More ridge on the aircraft did not make the search better.** The line integration put 1.7-8x more
+     ridge time on the true aircraft, but every passage now ends at p = 1.00: in all four, all nine
+     shifted-clock decoys fit to within 10 % of the real clock (N60RS 2.07-2.11 Hz against 2.13 Hz,
+     N456CS 1.20-1.37 Hz against 1.26 Hz). The true aircraft dropped from #3 to #5 on N60RS and out of the
+     candidates on N456CS. With a free source frequency per curve, a free clock offset and about 630
+     tracks, some flight somewhere fits a few short Doppler curves about as well as the right one. The
+     bottleneck is now the search's power to tell places apart, not the extractor. Runtime also grew up
+     to 13x, because more curves and one-flight-per-family make the fine search slower.
+  2. **The fit thresholds were not what stopped these runs.** In the first round, where the true aircraft
+     was found, its ridges fit well (N60RS 1.47 Hz, N456CS 0.73 Hz, both under `good_match_rms_hz = 2.0`).
+     The runs failed because wrong places fit as well (or decoys did), not because a true match was
+     labelled poor.
   3. **Real model error depends on the passage.** Feeding the dataset's own frequency tracks into the
      forward model at the triangulated spot gave 3.2-3.7 Hz rms for N60RS and N456CS, but those tracks
      have 2.3-2.8 Hz of point-to-point scatter of their own, so the model error there is only about 2 Hz.

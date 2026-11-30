@@ -95,6 +95,20 @@ def test_decoy_test_gives_a_small_p_value_for_a_real_match(world):
     assert res.verdict == "likely" and any("weak" in r for r in res.reasons)  # honest about few decoys
 
 
+def test_a_real_score_only_a_few_percent_better_than_every_decoy_is_a_tie():
+    """Regression (Livermore N748SP): real 0.83 Hz against 9 decoys at 0.86-0.89 Hz passed at p = 0.10 and
+    was reported `confident` with the wrong flights; scores that close are a tie, not a win."""
+    from doppler_locate.search.locate import LocateResult, apply_chance_test
+
+    e = np.empty(0)
+    tie = LocateResult([], "likely", [], (e, e, e), {})
+    apply_chance_test(tie, 0.8281, [144.0 * i for i in range(1, 10)], [0.8594, 0.8697, 0.865, 0.8633, 0.8581, 0.8618, 0.8683, 0.88, 0.8909])
+    assert tie.decoy_p == 1.0 and tie.verdict == "no_confident_match", (tie.decoy_p, tie.verdict)
+    win = LocateResult([], "likely", [], (e, e, e), {})
+    apply_chance_test(win, 0.30, [144.0 * i for i in range(1, 10)], [0.9 + 0.1 * i for i in range(9)])
+    assert win.decoy_p == pytest.approx(0.1) and win.verdict == "confident"
+
+
 def test_decoy_shifts_skip_windows_without_traffic(world):
     truth, _, _ = world
     loc = make_locator(truth)
@@ -125,15 +139,60 @@ def test_unreliable_timing_ridges_are_found_by_the_wide_clock_search(world):
     assert best.n_flights == 3 and res.stats["wide_seeds"] > 0
 
 
-def test_a_single_flight_matched_by_two_harmonic_ridges_is_not_dismissed_as_chance(world):
+def test_two_simultaneous_harmonics_are_one_source_not_two(world):
     truth, _, curves = world
     c = curves[0]
     harmonic_2 = type(c)(c.t, c.f * 2.0, c.k, c.t_emit_cpa, c.speed, c.distance, c.flags, "A2")
     res = make_locator([truth[0]]).search([c, harmonic_2], T0 + DELTA_TRUE, 3.0)
     best = res.candidates[0]
-    assert best.n_flights == 1 and best.harmonic_pair  # same flight, h ratio 2: not a coincidence
-    assert res.verdict == "ambiguous"  # but one aircraft alone still cannot pin a position
+    assert res.stats["sources"] == 1 and best.n_sources == 1
+    # they share a flight by construction, so that is no evidence against chance: like one curve
+    assert best.n_flights == 1 and not best.harmonic_pair
+    assert res.verdict == "ambiguous"  # one aircraft alone cannot pin a position
 
+
+def test_a_single_flight_matched_by_harmonics_heard_at_different_times_is_not_dismissed_as_chance(world):
+    truth, _, curves = world
+    c = curves[0]
+    mid = 0.5 * (c.t.min() + c.t.max())
+    a, b = c.t < mid - 1.0, c.t > mid + 1.0  # no overlap: two independent families
+    first = type(c)(c.t[a], c.f[a], c.k[a], c.t_emit_cpa, c.speed, c.distance, c.flags, "A1")
+    second = type(c)(c.t[b], 2.0 * c.f[b], c.k[b], c.t_emit_cpa, c.speed, c.distance, c.flags, "A2")
+    res = make_locator([truth[0]]).search([first, second], T0 + DELTA_TRUE, 3.0)
+    best = res.candidates[0]
+    assert res.stats["sources"] == 2
+    assert best.n_flights == 1 and best.harmonic_pair  # agreed on a flight independently, h ratio 2
+    assert res.verdict == "ambiguous"
+
+
+def test_harmonic_families_link_harmonics_but_not_other_aircraft_or_flat_tones(world):
+    from doppler_locate.search import ObservedCurve
+    from doppler_locate.search.locate import harmonic_families
+
+    _, _, curves = world
+    c = curves[0]
+    h = [type(c)(c.t, c.f * m, c.k, c.t_emit_cpa, c.speed, c.distance, c.flags, f"h{m}") for m in (2.0, 3.0)]
+    other = curves[1]  # another aircraft, overlapping in time
+    t = np.arange(c.t.min(), c.t.max(), 0.1)
+    flat = [ObservedCurve(t, np.full(len(t), f), np.ones(len(t)), 0.0, 1.0, 1.0) for f in (200.0, 300.0)]
+    fam = harmonic_families([c, *h, other, *flat])
+    assert fam[0] == fam[1] == fam[2]
+    assert len({fam[0], fam[3], fam[4], fam[5]}) == 4  # other aircraft and the flat 2:3 tones stay apart
+
+
+def test_curves_of_one_source_are_never_split_across_flights(world):
+    # the Livermore N748SP failure: four harmonics of one aircraft were each matched to a different flight.
+    # Declaring two different aircraft's curves one source must force them onto one flight (or leave one
+    # unexplained); undeclared, they match their two flights.
+    truth, distractors, curves = world
+    two = curves[:2]
+    free = make_locator(truth + distractors).search(two, T0, W)
+    assert free.candidates[0].n_flights == 2
+    tied = make_locator(truth + distractors).search(two, T0, W, families=[0, 0])
+    assert tied.stats["sources"] == 1
+    for cand in tied.candidates:
+        used = {f["icao"] for f in cand.flights if f["explained"]}
+        assert len(used) <= 1, used
 
 def test_a_poorly_fitting_curve_is_not_counted_as_a_matched_flight(world):
     """Regression (seen on real data): a 2.7 Hz match of a short ridge to a far jet counted as a second

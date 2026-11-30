@@ -36,3 +36,22 @@ def test_junk_and_short_ridges_are_skipped_and_weak_ones_are_capped():
     assert "ridge1" not in labels and "ridge2" not in labels  # static tone and a 2 s fragment
     assert labels[0] == "ridge3"  # the well-constrained ridge ranks first
     assert sum(c.time_sigma_s >= 100.0 for c in out) <= 2  # at most max_weak unreliable ones
+
+
+def test_points_the_fit_rejected_are_not_passed_to_the_search():
+    """Regression: where two lines cross nearly tangentially a ridge can run on along the other line. Its
+    fit rejects those points as outliers, and they must not reach the search (which would then score the
+    true aircraft as a poor match)."""
+    from doppler_locate.detect import HarmonicGroup
+    from doppler_locate.detect.fit import fit_group
+    from doppler_locate.search import ObservedCurve
+
+    good = ridge(20, 75)
+    t_off = np.arange(75, 85, 0.05)
+    jumped = Track(0, np.concatenate([good.times, t_off]), np.concatenate([good.freqs, np.full(len(t_off), 200.0)]), np.full(len(good.times) + len(t_off), 5.0))
+    fit = fit_group(HarmonicGroup([jumped], [1]), FitConfig(c=C))
+    assert fit.ok and fit.n_inliers < fit.n_points
+    for cv in (ObservedCurve.from_fit(HarmonicGroup([jumped], [1]), fit, max_points=10_000), curves_from_ridges([jumped], FitConfig(c=C))[0]):
+        resid = cv.f - received_frequency(cv.t, T0, V, D, F0, C)
+        assert np.max(np.abs(resid)) < 1.5, (cv.label, np.max(np.abs(resid)))
+        assert cv.t.max() < 76.0  # the run-on along the other line is gone
