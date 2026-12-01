@@ -6,3 +6,4 @@ __pycache__/
 out/
 *.wav
 data/
+bench/cases.local.json
