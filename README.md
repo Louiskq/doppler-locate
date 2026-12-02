@@ -4,6 +4,8 @@ Estimate where a recording was made by matching the Doppler curves of aircraft h
 historical ADS-B flight tracks ([adsb.lol](https://adsb.lol)). It is built to say "no confident match"
 rather than guess. **Research prototype: it has not confidently located any single real recording.**
 
+![An airliner's two tones in a London phone recording, with the pitch predicted from its ADS-B track](docs/img/london.png)
+
 ## How it works
 1. **Curves.** Find tones in the spectrogram whose pitch slides down as an aircraft passes; fit speed,
    closest-approach distance and time.
@@ -33,6 +35,8 @@ over a whole country, and `--remote HOST` keeps the large ADS-B and terrain down
 | Livermore, 4 single-aircraft recordings | Declined (correct: one aircraft cannot fix a point). |
 | **Livermore, 37 recordings from one spot, scored together** | **True spot ranked 1st of 55,471 grid cells, within 0.1 km, and beat all 9 decoy clocks (nearest decoy 14 % worse).** |
 | DOPPLERGEIST (another public tool) on the same 48 US recordings | 0 located. |
+
+![37 Livermore recordings scored together: the real clock finds the recorder, every decoy clock lands 28-49 km away](docs/img/livermore.png)
 
 ## Conclusions
 * **One aircraft cannot locate a recording.** It fixes your distance from its track, but not which side
