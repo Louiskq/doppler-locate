@@ -107,13 +107,17 @@ def test_line_integration_recovers_a_curve_too_faint_for_per_frame_detection():
     # image along short sloped lines lifts the tone above the threshold, and the fit is accurate
     _, y = synth_flyover(amp=0.006, harmonics=(1,), amps=(1.0,), hum=False, seed=3)
     spec = compute_spectrogram(y, SR, SpectrogramConfig())
-    res = extract_curves(spec, spec.normalised(), c=343.0)
+    res = extract_curves(spec, spec.normalised(), ridge_cfg=RidgeConfig(line_s=1.0), c=343.0)
     good = [f for f in res.fits if f.ok]
     assert len(good) == 1, [f.flags for f in res.fits]
     v = good[0].values
     assert abs(v["speed_mps"] - 80.0) < 4.0 and abs(v["cpa_distance_m"] - 400.0) < 40.0
     assert abs(v["t_emit_cpa_s"] - 45.0) < 0.5 and abs(v["fundamental_hz"] - 180.0) < 1.0
     assert good[0].rms_hz < 1.0
+
+
+def test_line_integration_is_off_by_default():
+    assert RidgeConfig().line_s == 0.0
 
 
 def test_line_integration_does_not_invent_ridges_in_noise():

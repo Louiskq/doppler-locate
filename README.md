@@ -4,9 +4,11 @@ Estimate where an audio/video recording was made by matching the Doppler curves 
 aircraft heard in it against historical ADS-B flight tracks.
 
 Status: **all 7 stages built.** Audio -> ridges -> forward model -> ADS-B -> location -> report, a
-country-scale tiled search, and validation on real recordings. **It does not yet locate real recordings
-reliably** (see "Stage 7" below): on every real recording tried it either declined to name a place or was
-wrong, and it is built to decline rather than guess. It is a research prototype, not a finished product.
+country-scale tiled search, and validation on real recordings. **It does not locate single real
+recordings** (see "Stage 7" and "Conclusions" below): on every one tried it declined to name a place, and
+it is built to decline rather than guess. The best single result (central London) identified the right
+flight and put the right answer second, about 2 km off. Combining 37 recordings made at one spot did find
+that spot. It is a research prototype, not a finished product.
 
 ## Quick start
 ```bash
@@ -19,9 +21,11 @@ uv run pytest
 ## Stage 2: what `extract` does
 1. **Ridges.** Peaks are detected on a whitened spectrogram, located to ~0.03 Hz by a parabola
    on the raw dB values, and linked into continuous tracks. Near-static tones (mains hum,
-   machinery) are rejected because they do not shift in frequency. Before peak picking the image is
-   **integrated along short sloped lines** (1 s, slopes up to +/-60 Hz/s, best slope kept; `RidgeConfig.line_s`,
-   0 switches it off). On the Livermore phone recordings a real aircraft tone is only a robust z of about
+   machinery) are rejected because they do not shift in frequency. Optionally, before peak picking the
+   image is **integrated along short sloped lines** (slopes up to +/-60 Hz/s, best slope kept;
+   `RidgeConfig.line_s`, **off by default**, 1.0 = 1 s). It is off because on noisy recordings it made
+   junk ridges (Dublin: 11 ridges became 207, and its top candidate moved from 4.7 to 11.5 km from the
+   truth); on the other benchmark cases it was mixed (see "Benchmark"). On the Livermore phone recordings a real aircraft tone is only a robust z of about
    2 per frame (detection threshold 3), so it gave peaks in 12-42 % of frames and broke into fragments;
    with the line integration the ridge time lying on the aircraft went from 5 to 42 s (N748SP), 102 to
    178 s (N60RS) and 10 to 38 s (N456CS), at about 5 % of real time. Steeper parts of a curve keep their
@@ -204,7 +208,7 @@ When no location can be claimed (`no_confident_match`) the map and JSON say so a
 The CLI prints the verdict wording, the ranked candidates and the first caveats.
 
 ## Stage 7: validation on real recordings
-All of this was run; none of it located a real recording correctly. (The posterior masses quoted here come
+All of this was run; no single real recording was located with a confident verdict. (The posterior masses quoted here come
 from runs made before a fix: mass used to be shared out over the reported modes only, at most 8, so where
 a run had more modes these percentages are somewhat too high.)
 * **Own recording (`recording2.m4a`, a phone recording in west Dublin, 2026-11-18 ~11:19 UTC).** Searching a Dublin box with the clock known to +/-60 s: **the first
@@ -218,7 +222,25 @@ a run had more modes these percentages are somewhat too high.)
   6.9 km and the real miss was 11 km: the radii are not calibrated.** The recording is probably
   dominated by machinery or ventilation tones with slow wobble, which the ridge tracker mistakes for
   distant-aircraft curves; the tool does not yet reject them (a persistence-based filter did not separate
-  them from real aircraft ridges, so none was shipped).
+  them from real aircraft ridges, so none was shipped). With line integration on (see Stage 2) the
+  extractor made 207 ridges and the top candidate moved to 11.5 km; with it off, 11 ridges, and the same
+  candidate wins every run, 4.7 km from the approximate spot (p = 0.30; with a smaller west-Dublin box,
+  p = 0.20, same place). The file's own timestamp (19:03 UTC) does not match the stated start; a run at
+  the start that timestamp implies (18:28 UTC) fitted worse (2.4-2.9 Hz against 1.7 Hz, candidates
+  scattered around Dublin Airport), so 11:19 stands and the file time is when it was saved.
+* **Own recording (`Nextr.m4a`, central London, 2026-12-01, start 13:34 UTC to the minute, 594 s).** One
+  airliner, clearly heard: two tones (about 1720 -> 1290 Hz and 655 -> 450 Hz) that fit independently to
+  the same pass, 73 m/s at about 2 km slant range. The automatic detector missed one tone and broke the
+  other into pieces that fitted as road traffic, so both were traced by hand (`extract --path`). Searching
+  all of Greater London (508 tracks), **both tones matched the right flight**, BAW45EM, an A321neo on
+  Heathrow approach at about 4300 ft, and the predicted curves follow the observed ones closely, kink
+  included. The two candidates are the two sides of its track: #1 (72 %) was on the wrong side, about
+  3.2 km from the recorder; **#2 (16 %) was on the right side, about 2.1 km away**, almost all of it along
+  the track (about 30 s of clock at 70 m/s). The verdict was `no_confident_match`, for two reasons: one
+  aircraft cannot say which side, and the fit rms (4.2-4.3 Hz) failed the flat 2 Hz "good match" rule,
+  which is too strict for tones at 450-1700 Hz with a few Hz of tracing scatter (it should scale with
+  frequency). The 95 % radius of #2 was 758 m against a 2.1 km miss: again not calibrated. This is the best
+  real single-recording result: right flight, right distance from its track, wrong side ranked first.
 * **Eclipse Soundscapes (public, Zenodo, CC BY 4.0, AudioMoth WAVs with UTC filenames and published site
   coordinates): 11 windows at 5 sites near airports.** No confident results. One window produced a false
   `likely`, which the chance test caught. Nothing here shows the method working on real sound.
@@ -270,13 +292,50 @@ a run had more modes these percentages are somewhat too high.)
      have 2.3-2.8 Hz of point-to-point scatter of their own, so the model error there is only about 2 Hz.
      N748SP fits at 10 Hz against 1.2 Hz of scatter (mostly ADS-B track glitches, see "Known limitations"),
      and N814SR at 13 Hz against about 9 Hz of scatter (the remainder not explained).
+  4. **Many passages from one spot do locate it.** All 40 passages of the dataset share one recorder, so
+     they can be scored together (`bench/joint_passes.py`, not part of the CLI): for each passage, a
+     free-clock score map of its largest harmonic family (one flight, clock within +/-18 s) on a 400 m
+     grid over the Bay Area box, then J = mean over passages of min((rms / best rms of that passage)^2, 25).
+     37 passages gave curves. **With the real clocks the true cell ranks 1 of 55,471 (J = 4.43; the top 8
+     cells are all within 0.9 km).** With every passage's clock shifted by the same decoy offset
+     (+/-144, +/-288, +/-432, +/-576, +720 s), the best J is 5.05-7.10, always at a place 28-49 km
+     away, and the true cell drops to rank 9,133-52,451. The closest decoy is 14 % worse than the real
+     clock: past the 10 % margin, but not by much, and with 9 decoys p cannot go below 0.10. Caveat: the
+     "true" spot was itself triangulated from these passages (from the ADS-B geometry and the dataset's
+     frequency tracks, not from this score).
 * **Other public sets:** AeroSonicDB exists (CC BY-NC 4.0); it has not been run.
-* **Comparison with DOPPLERGEIST** (a separate public project, PolyForm Noncommercial 1.0.0; installed
-  only for personal testing, nothing copied): on `recording2.m4a` its detector (which decodes to 4 kHz)
-  reported `no_supported_events`. This says nothing about it on recordings it is designed for.
+* **Comparison with DOPPLERGEIST** (a separate public project, PolyForm Noncommercial 1.0.0, v0.1.3;
+  installed only for personal testing, nothing copied). Run on the 48 US recordings above (40 Livermore
+  passages with the Bay Area box, 8 Eclipse windows with their site boxes, `--online`): **0 located**.
+  38 stopped before searching (`unreconciled_discovery_group`: its harmonic grouping rejected the
+  detected ridges), 5 found no supported events, 4 had too few independent events, 1 failed on a
+  decompression error. On `recording2.m4a` it reported `no_supported_events`. Its documentation makes no
+  accuracy claim: its demo is one Livermore passage in a small city box with a hand-picked band, where
+  its top candidates were 110-481 m away and still not accepted. Our boxes were larger than its demo's,
+  but 38 of the 48 stopped before the search, where the box does not matter.
 
-What would settle whether the method works: a 15-20 minute outdoor recording near a flight path with the
-exact spot and UTC start time, ideally several, then tuning the ridge filter and calibrating the radii on them.
+## Benchmark
+`bench/run.py TAG` reruns every real recording with a known position (`bench/cases.json`: 8 Eclipse
+windows and 4 Livermore passages; private recordings go in `bench/cases.local.json`, not in git) and
+writes `out/bench/TAG/summary.md`: verdict, p, curves, best rms, distance of the top candidate and the
+nearest of the top 5, and whether any claim is false. Results on the 10 fast cases (Dublin, 8 Eclipse,
+N814SR), line integration on / off: **0 located and 0 false claims either way.** With it off the top
+candidate was closer on Dublin (4.7 against 11.5 km), Eclipse 757 12:00 (16.5 against 46 km) and 806
+15:00 (16.7 against 20.6 km; its #2 at 1.8 km), further on three others, and three Eclipse windows gave
+no curves at all.
+
+## Conclusions
+* **One recording with one aircraft cannot be located**, and that is geometry, not a tool defect: one
+  pass fixes the distance from the track and, with an exact clock, the position along it, but not the
+  side. With a free clock it is two lines, and among hundreds of flights some other place fits as well.
+  The London recording is the clean case of this: right flight, right distance, wrong side first.
+* **Several aircraft heard from one spot is what makes a fix possible.** 37 Livermore passages, each a
+  single aircraft, located their recorder to under 1 km and beat every decoy clock. One recording with
+  two or three clear, close aircraft in different directions should do the same; none of the real
+  recordings tried here had that.
+* **What would help most, in order:** the exact start time (to the second), a curve detector that does
+  not need hand tracing on phone audio, a fit threshold proportional to frequency, calibrated radii, and
+  a built-in multi-recording mode with its own chance test.
 
 ## Known limitations (be sceptical of the numbers)
 * The fit assumes a **straight, constant-speed** path and a uniform speed of sound (set `--temp`).
@@ -313,8 +372,11 @@ exact spot and UTC start time, ideally several, then tuning the ridge filter and
   by design cannot pin a position on its own. The result is a correct location backed by one aircraft and
   a decoy test, not by two independent flights. This is audio *synthesised from the same ADS-B model*, so
   it tests the pipeline, not real acoustics.
-* Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not calibrated**: on the
-  one real recording with a known spot the best candidate was ~11-20 km away against a 95 % radius of 3-8 km.
+* Stage 5 assumes a single uniform clock offset; the posterior is tempered but **not calibrated**: in
+  Dublin the best candidate was ~11-20 km away against a 95 % radius of 3-8 km, and in London the right-side
+  candidate was 2.1 km away against a 95 % radius of 758 m.
+* The "good match" rule is a flat 2 Hz rms. That is too strict for high tones (in London, a right-flight
+  fit at 1300-1700 Hz scored 4.3 Hz) and too loose for low ones; it should scale with frequency.
   Treat the radii as statistical only. Wind and refraction are ignored in the search.
 * **Machinery, ventilation and other steady tones with a slow wobble can be mistaken for the Doppler curve
   of a distant aircraft.** The tool does not yet reject them; the chance test is the only guard.
@@ -327,10 +389,11 @@ exact spot and UTC start time, ideally several, then tuning the ridge filter and
   Smoothing is not in the tool: it was not shown to change any search result, because the extractor
   gave that passage only one ridge. One passage (N814SR) still fits at 13 Hz for a reason I have not found.
 * A recording that contains only one extractable flyover cannot be located (the verdict says so).
-* Validated on synthetic signals and on audio synthesised from real ADS-B tracks. On real recordings
-  (Stage 7 above) it has so far declined or been wrong, never right.
+* Validated on synthetic signals and on audio synthesised from real ADS-B tracks. On real single
+  recordings (Stage 7 above) it has always declined; at best (London) the right place was its second
+  candidate.
 
 ## Data and licences
 ADS-B history is from adsb.lol (ODbL); keep that attribution on anything derived from it. Ground heights are
 Copernicus GLO-30 with EGM2008. The Eclipse Soundscapes recordings and the Livermore smartphone passages
-used for testing are CC BY 4.0.
+used for testing are CC BY 4.0. The code is MIT-licensed (`LICENSE`).

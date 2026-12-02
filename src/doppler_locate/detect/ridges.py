@@ -24,7 +24,7 @@ class RidgeConfig:
     min_duration_s: float = 4.0
     min_hit_fraction: float = 0.6  # detections / frames spanned
     min_shift_fraction: float = 0.015  # reject near-static tones (mains hum, machinery)
-    line_s: float = 1.0  # integrate the image along short sloped lines this long before peak picking (0: off)
+    line_s: float = 0.0  # integrate the image along short sloped lines this long before peak picking (0: off; 1.0 helps faint lines on quiet recordings but makes junk ridges on noisy ones)
     line_max_slope_hz_s: float = 60.0  # steepest line integrated; steeper parts keep their per-frame score
 
 
